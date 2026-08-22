@@ -256,6 +256,7 @@ SF10 lean results:
 | Pure Flink Java Parquet | 150.288 s | 399,141 | 1,651,064,832 B | 5,227,425,001 | 59,986,052 rows |
 | Original Flink + JNI/Rust pages | 113.964 s | 526,360 | 763,490,304 B | 3,817,257,539 | 59,986,052 rows |
 | **Optimized Flink + JNI/Rust pages** | **94.736 s median** | **633,192** | **680,484,864 B median** | **3,817,332,509** | **59,986,052 rows** |
+| Adaptive-dictionary Flink + JNI/Rust pages | 90.651 s median | 661,725 | 688,984,064 B median | 4,094,168,135 | 59,986,052 rows |
 
 Against pure Flink Java, the original JNI path completed 24.17% sooner and the
 optimized median completed 36.96% sooner. The optimized path delivered 58.64%
@@ -266,7 +267,7 @@ optimized median reached 25.648 MiB/s.
 The output byte counts are not equivalent: Flink Java writes compact decimals as
 `FIXED_LEN_BYTE_ARRAY` with 128 MiB row groups, while the JNI writer preserves
 the input's `INT64` decimal representation and caps row groups at 1,048,576
-rows. All three outputs are required/non-nullable, uncompressed, and logically
+rows. All four outputs are required/non-nullable, uncompressed, and logically
 equal, but part of the JNI throughput advantage reflects writing fewer bytes.
 That original JNI run used 1,346 8 MiB pages carrying 10,804,510,400
 row-payload bytes and recorded 32.454 s native source fill, 78.438 s source
@@ -298,6 +299,35 @@ native page envelope once, transpose arbitrary-schema null state in one
 row-major pass, prepare Arrow batches once across page boundaries, precisely
 zero only unwritten row bytes, and use the measured 1 MiB page size.
 
+### Adaptive dictionary SF10 experiment
+
+The schema/data-generic `adaptive` policy was measured with Flink 2.3.0 using
+the same input hash, 1 MiB pages, scalar kernel, and no read-ahead as the
+accepted default. Three fresh profiler-off JVM forks, each with one full
+warm-up and an exact comparison, produced:
+
+| Metric | Adaptive result | Versus default dictionaries |
+|---|---:|---:|
+| Timed forks | 91.302 s, 90.651 s, 89.322 s | — |
+| Median (min/max) | 90.651 s (89.322/91.302 s) | 4.31% faster |
+| Runtime CV | 0.91% | lower than 2.57% |
+| Median throughput | 661,725 rows/s | 4.51% higher |
+| Median peak RSS | 688,984,064 B | 1.25% higher |
+| Output bytes | 4,094,168,135 | 7.25% larger |
+| Logical comparison | 59,986,052 rows in every fork | identical |
+
+The sampled rule disabled dictionaries for `l_partkey`, `l_suppkey`,
+`l_extendedprice`, and `l_comment`; all other columns retained dictionary
+encoding. These choices came exclusively from sampled types, values, and
+nulls—not column names. Against the previously recorded pure Flink Java
+baseline, the adaptive median is 39.68% faster, delivers 65.79% more rows/s,
+uses 58.27% less peak RSS, and writes 21.68% fewer bytes.
+
+The adaptive policy remains opt-in. Its bounded prefix sample produced a
+repeatable speed improvement, but the 7.25% storage regression shows that the
+sample/size estimator did not represent full-SF10 dictionary reuse well enough
+to replace default Parquet dictionaries.
+
 Rejected/optional experiments remain explicit:
 
 - forced AVX2 was slower than scalar on the 32,768-row `lineitem` Criterion
@@ -310,7 +340,8 @@ Rejected/optional experiments remain explicit:
 - 8K/32K reader/writer batches, larger pages, and the tested row-group changes
   did not beat the accepted configuration. The original name-based selective
   dictionary prototype was discarded; the replacement `adaptive` policy uses
-  bounded per-column value statistics and remains experimental until measured.
+  bounded per-column value statistics and remains an explicit speed/storage
+  trade-off after SF10 measurement.
 
 The optimized CPU reprofile is in the ignored local artifact
 `java/target/profiles/opt-sf10-cpu.html`. The eliminated Java payload scans and
