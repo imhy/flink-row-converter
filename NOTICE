@@ -1,0 +1,10 @@
+flink-row-converter
+Copyright 2026 Sergey Sokolov
+
+This product includes a modified, minimal subset of the async-profiler Java API.
+Copyright The async-profiler authors. See
+java/src/main/resources/META-INF/NOTICE.async-profiler for details.
+
+Generated lock data and binary/text codec fixtures cannot safely embed comment
+headers. They are distributed under the root Apache-2.0 LICENSE; their generator
+sources carry explicit Apache-2.0 headers.
