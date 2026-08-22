@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/flink-row-core",
+    "crates/flink-row-jni",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+arrow-array = "59.2"
+arrow-schema = "59.2"
+arrow-buffer = "59.2"
+jni = "0.21"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

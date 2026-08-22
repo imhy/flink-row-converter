@@ -1,0 +1,13 @@
+[package]
+name = "flink-row-jni"
+description = "JNI bridge exposing flink-row-core page fill/consume to Java"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+flink-row-core = { path = "../flink-row-core" }
+jni.workspace = true

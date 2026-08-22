@@ -1,0 +1,17 @@
+arity=16
+l_orderkey,bigint,true
+l_partkey,bigint,true
+l_suppkey,bigint,true
+l_linenumber,int,true
+l_quantity,decimal(15,2),true
+l_extendedprice,decimal(15,2),true
+l_discount,decimal(15,2),true
+l_tax,decimal(15,2),true
+l_returnflag,string,true
+l_linestatus,string,true
+l_shipdate,date,true
+l_commitdate,date,true
+l_receiptdate,date,true
+l_shipinstruct,string,true
+l_shipmode,string,true
+l_comment,string,true

@@ -1,0 +1,3 @@
+arity=2
+s,string,true
+bin,binary,true

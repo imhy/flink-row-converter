@@ -1,0 +1,12 @@
+arity=11
+b,boolean,true
+i8,tinyint,true
+i16,smallint,true
+i32,int,true
+i64,bigint,true
+f32,float,true
+f64,double,true
+d,date,true
+s,string,true
+bin,binary,true
+dec,decimal(18,2),true

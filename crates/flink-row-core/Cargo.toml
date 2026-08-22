@@ -1,0 +1,32 @@
+[package]
+name = "flink-row-core"
+description = "Flink BinaryRowData <-> Arrow RecordBatch codec (pure Rust, no JNI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["parquet"]
+parquet = ["dep:parquet"]
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+arrow-buffer.workspace = true
+thiserror = "2"
+parquet = { version = "59.2", features = ["arrow"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[example]]
+name = "inspect_schema"
+required-features = ["parquet"]
+
+[[example]]
+name = "parquet_roundtrip"
+required-features = ["parquet"]
+
+[[example]]
+name = "parquet_compare"
+required-features = ["parquet"]
