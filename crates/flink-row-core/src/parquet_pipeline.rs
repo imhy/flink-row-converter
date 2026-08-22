@@ -17,7 +17,8 @@
 //! Stateful Parquet <-> Flink row-page pipeline for the TPC-H lineitem MVP.
 
 use std::fs::File;
-use std::path::Path;
+use std::mem;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -25,7 +26,9 @@ use arrow_array::{RecordBatch, RecordBatchReader};
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
+use parquet::schema::types::ColumnPath;
 
+use crate::adaptive_dictionary::AdaptiveDictionarySampler;
 use crate::encode::PreparedBatch;
 use crate::error::{CodecError, Result};
 use crate::page::{self, FNV1A64_OFFSET};
@@ -39,6 +42,7 @@ pub const WRITER_MAX_ROW_GROUP_ROWS: usize = 1_048_576;
 pub enum DictionaryPolicy {
     Default,
     Off,
+    Adaptive,
 }
 
 impl DictionaryPolicy {
@@ -46,8 +50,9 @@ impl DictionaryPolicy {
         match value {
             "default" => Ok(Self::Default),
             "off" => Ok(Self::Off),
+            "adaptive" => Ok(Self::Adaptive),
             _ => Err(CodecError::InvalidState(format!(
-                "invalid dictionary policy {value:?}; expected default or off"
+                "invalid dictionary policy {value:?}; expected default, off, or adaptive"
             ))),
         }
     }
@@ -298,12 +303,22 @@ impl ParquetRowSource {
 
 pub struct ParquetRowSink {
     writer: Option<ArrowWriter<File>>,
+    adaptive: Option<Box<AdaptiveWriterState>>,
     codec: FlinkRowCodec,
     validation: bool,
     checksum: u64,
     stats: WriterStats,
     first_failure: Option<String>,
     max_row_group_bytes: usize,
+}
+
+struct AdaptiveWriterState {
+    output_file: File,
+    output_path: PathBuf,
+    arrow_schema: Arc<arrow_schema::Schema>,
+    writer_options: WriterOptions,
+    sampler: AdaptiveDictionarySampler,
+    pending_batches: Vec<RecordBatch>,
 }
 
 impl ParquetRowSink {
@@ -323,18 +338,35 @@ impl ParquetRowSink {
             ));
         }
         schema.validate_lineitem()?;
-        let file = File::create(path)?;
-        let mut properties = WriterProperties::builder()
-            .set_write_batch_size(options.batch_rows)
-            .set_max_row_group_row_count(Some(options.max_row_group_rows));
-        properties = match options.dictionary_policy {
-            DictionaryPolicy::Default => properties,
-            DictionaryPolicy::Off => properties.set_dictionary_enabled(false),
+        let output_path = path.as_ref().to_path_buf();
+        let file = File::create(&output_path)?;
+        let arrow_schema = Arc::new(schema.to_arrow());
+        let (writer, adaptive) = match options.dictionary_policy {
+            DictionaryPolicy::Default | DictionaryPolicy::Off => (
+                Some(Self::open_writer(
+                    file,
+                    Arc::clone(&arrow_schema),
+                    options,
+                    None,
+                    schema,
+                )?),
+                None,
+            ),
+            DictionaryPolicy::Adaptive => {
+                let adaptive = AdaptiveWriterState {
+                    output_file: file,
+                    output_path,
+                    arrow_schema,
+                    writer_options: options,
+                    sampler: AdaptiveDictionarySampler::new(schema),
+                    pending_batches: Vec::new(),
+                };
+                (None, Some(Box::new(adaptive)))
+            }
         };
-        let writer =
-            ArrowWriter::try_new(file, Arc::new(schema.to_arrow()), Some(properties.build()))?;
         Ok(Self {
-            writer: Some(writer),
+            writer,
+            adaptive,
             codec: FlinkRowCodec::new_with_kernel_mode(schema.clone(), options.kernel_mode)?,
             validation,
             checksum: FNV1A64_OFFSET,
@@ -342,6 +374,92 @@ impl ParquetRowSink {
             first_failure: None,
             max_row_group_bytes: options.max_row_group_bytes,
         })
+    }
+
+    fn open_writer(
+        file: File,
+        arrow_schema: Arc<arrow_schema::Schema>,
+        options: WriterOptions,
+        dictionary_columns: Option<&[bool]>,
+        schema: &RowSchema,
+    ) -> Result<ArrowWriter<File>> {
+        let mut properties = WriterProperties::builder()
+            .set_write_batch_size(options.batch_rows)
+            .set_max_row_group_row_count(Some(options.max_row_group_rows));
+        properties = match options.dictionary_policy {
+            DictionaryPolicy::Default => properties,
+            DictionaryPolicy::Off => properties.set_dictionary_enabled(false),
+            DictionaryPolicy::Adaptive => {
+                let dictionary_columns = dictionary_columns.ok_or_else(|| {
+                    CodecError::InvalidState(
+                        "adaptive dictionary writer opened before sampling".into(),
+                    )
+                })?;
+                if dictionary_columns.len() != schema.arity() {
+                    return Err(CodecError::InvalidState(format!(
+                        "adaptive dictionary decision count {} does not match schema arity {}",
+                        dictionary_columns.len(),
+                        schema.arity()
+                    )));
+                }
+                let mut adaptive = properties.set_dictionary_enabled(false);
+                for (field, enabled) in schema.fields.iter().zip(dictionary_columns) {
+                    if *enabled {
+                        adaptive = adaptive.set_column_dictionary_enabled(
+                            ColumnPath::new(vec![field.name.clone()]),
+                            true,
+                        );
+                    }
+                }
+                adaptive
+            }
+        };
+        Ok(ArrowWriter::try_new(
+            file,
+            arrow_schema,
+            Some(properties.build()),
+        )?)
+    }
+
+    fn initialize_adaptive_writer(&mut self) -> Result<()> {
+        if self.writer.is_some() {
+            return Ok(());
+        }
+        let mut adaptive = self.adaptive.take().ok_or_else(|| {
+            CodecError::InvalidState("writer is already closed or not adaptive".into())
+        })?;
+        let dictionary_columns = adaptive.sampler.dictionary_columns();
+        self.writer = Some(
+            Self::open_writer(
+                adaptive.output_file,
+                Arc::clone(&adaptive.arrow_schema),
+                adaptive.writer_options,
+                Some(&dictionary_columns),
+                self.codec.schema(),
+            )
+            .map_err(|error| {
+                CodecError::InvalidState(format!(
+                    "failed to initialize adaptive writer {}: {error}",
+                    adaptive.output_path.display()
+                ))
+            })?,
+        );
+        for batch in mem::take(&mut adaptive.pending_batches) {
+            self.write_batch(&batch)?;
+        }
+        Ok(())
+    }
+
+    fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| CodecError::InvalidState("writer is not initialized".into()))?;
+        writer.write(batch)?;
+        if self.max_row_group_bytes > 0 && writer.in_progress_size() >= self.max_row_group_bytes {
+            writer.flush()?;
+        }
+        Ok(())
     }
 
     pub fn write_page(&mut self, page_buffer: &[u8]) -> Result<()> {
@@ -370,22 +488,15 @@ impl ParquetRowSink {
             let rows = validated.info.row_count;
             let payload_bytes = validated.payload_bytes;
             let batch = self.codec.decode_validated_page(validated)?;
-            self.writer
-                .as_mut()
-                .ok_or_else(|| CodecError::InvalidState("writer is already closed".into()))?
-                .write(&batch)?;
-            if self.max_row_group_bytes > 0
-                && self
-                    .writer
-                    .as_ref()
-                    .expect("writer checked above")
-                    .in_progress_size()
-                    >= self.max_row_group_bytes
-            {
-                self.writer
-                    .as_mut()
-                    .expect("writer checked above")
-                    .flush()?;
+            if let Some(adaptive) = self.adaptive.as_mut() {
+                adaptive.sampler.observe(&batch)?;
+                let sample_complete = adaptive.sampler.is_complete();
+                adaptive.pending_batches.push(batch);
+                if sample_complete {
+                    self.initialize_adaptive_writer()?;
+                }
+            } else {
+                self.write_batch(&batch)?;
             }
             Ok((rows, payload_bytes, checksum))
         })();
@@ -406,6 +517,19 @@ impl ParquetRowSink {
     }
 
     pub fn close(mut self) -> Result<WriterStats> {
+        let initialize_result = if self.writer.is_none() {
+            self.initialize_adaptive_writer()
+        } else {
+            Ok(())
+        };
+        if let Err(error) = initialize_result {
+            if let Some(failure) = self.first_failure {
+                return Err(CodecError::InvalidState(format!(
+                    "writer was poisoned by its first failure: {failure}"
+                )));
+            }
+            return Err(error);
+        }
         let footer_result = self
             .writer
             .take()

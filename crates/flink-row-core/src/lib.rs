@@ -28,6 +28,9 @@ mod decode;
 mod encode;
 
 #[cfg(feature = "parquet")]
+mod adaptive_dictionary;
+
+#[cfg(feature = "parquet")]
 pub mod parquet_pipeline;
 
 pub use encode::PageBuilder;

@@ -162,7 +162,7 @@ and synchronous source fill. Benchmark-only overrides support:
 --page-bytes N
 --max-row-group-rows N
 --max-row-group-bytes N
---dictionary-policy default|off
+--dictionary-policy default|off|adaptive
 --kernel scalar|auto|avx2
 --read-ahead true|false
 ```
@@ -174,6 +174,16 @@ malformed pages; reused-page byte parity; null-bitmap word boundaries; and
 scalar versus AVX2 tails. Nullable data builds real Arrow validity state;
 validity is elided only for required or provably all-valid columns. `lineitem`
 remains the end-to-end workload, not a codec specialization.
+
+The experimental `adaptive` dictionary policy buffers and samples at most the
+first 65,536 rows before opening the Parquet writer. For every supported
+column, it measures exact distinct values and estimates dictionary-value plus
+index bytes against plain-value bytes. Dictionary encoding is enabled only
+when the estimate saves at least 20%; booleans, all-null samples, and
+variable-width columns whose distinct sample exceeds the bounded 8 MiB tracked
+value-byte budget remain non-dictionary. The rule uses column ordinals, Arrow
+types, nulls, and values only. Field and table names never participate, and all
+buffered rows are written through the ordinary Arrow/Parquet path.
 
 ### Profiling the measured job
 
@@ -298,9 +308,9 @@ Rejected/optional experiments remain explicit:
   372 MB to 821 MB (2.21x), so it is exposed as a storage/speed trade-off and
   is not the default;
 - 8K/32K reader/writer batches, larger pages, and the tested row-group changes
-  did not beat the accepted configuration. A prototype selective-dictionary
-  policy was discarded because it encoded `lineitem` column names instead of a
-  generally applicable decision rule.
+  did not beat the accepted configuration. The original name-based selective
+  dictionary prototype was discarded; the replacement `adaptive` policy uses
+  bounded per-column value statistics and remains experimental until measured.
 
 The optimized CPU reprofile is in the ignored local artifact
 `java/target/profiles/opt-sf10-cpu.html`. The eliminated Java payload scans and

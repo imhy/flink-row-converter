@@ -31,7 +31,7 @@ public record PipelineOptions(
         boolean readAhead)
         implements Serializable {
     private static final long serialVersionUID = 1L;
-    private static final Set<String> DICTIONARY_POLICIES = Set.of("default", "off");
+    private static final Set<String> DICTIONARY_POLICIES = Set.of("default", "off", "adaptive");
     private static final Set<String> KERNEL_MODES = Set.of("scalar", "auto", "avx2");
 
     public static final PipelineOptions DEFAULT =
@@ -50,7 +50,7 @@ public record PipelineOptions(
         }
         if (!DICTIONARY_POLICIES.contains(dictionaryPolicy)) {
             throw new IllegalArgumentException(
-                    "dictionary policy must be default or off: " + dictionaryPolicy);
+                    "dictionary policy must be default, off, or adaptive: " + dictionaryPolicy);
         }
         if (!KERNEL_MODES.contains(kernelMode)) {
             throw new IllegalArgumentException("kernel mode must be scalar, auto, or avx2: " + kernelMode);

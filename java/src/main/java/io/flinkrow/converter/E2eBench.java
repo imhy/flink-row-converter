@@ -196,7 +196,7 @@ public final class E2eBench {
                             + "[--profile off|async-cpu|async-alloc|native-mem] [--profile-out <profile.html>] "
                             + "[--reader-batch-rows N] [--writer-batch-rows N] [--page-bytes N] "
                             + "[--max-row-group-rows N] [--max-row-group-bytes N] "
-                            + "[--dictionary-policy default|off] [--kernel scalar|auto|avx2] "
+                            + "[--dictionary-policy default|off|adaptive] [--kernel scalar|auto|avx2] "
                             + "[--read-ahead true|false] [--expected-rows N]");
         }
         Path input = Path.of(args[0]).toAbsolutePath();

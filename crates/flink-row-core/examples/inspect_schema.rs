@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+use std::collections::BTreeSet;
+
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::reader::FileReader;
 
@@ -39,13 +41,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     RowSchema::from_arrow(builder.schema())?.validate_lineitem()?;
     println!("rows: {rows}");
     let s = md.file_metadata().schema_descr();
-    for c in s.columns() {
+    for (column_index, c) in s.columns().iter().enumerate() {
+        let encodings: BTreeSet<String> = md
+            .row_groups()
+            .iter()
+            .flat_map(|row_group| row_group.columns()[column_index].encodings())
+            .map(|encoding| format!("{encoding:?}"))
+            .collect();
         println!(
-            "{:<16} phys={:?} logical={:?} converted={:?}",
+            "{:<16} phys={:?} logical={:?} converted={:?} encodings={}",
             c.name(),
             c.physical_type(),
             c.logical_type_ref(),
-            c.converted_type()
+            c.converted_type(),
+            encodings.into_iter().collect::<Vec<_>>().join(",")
         );
     }
     Ok(())

@@ -233,6 +233,55 @@ fn configured_reader_and_writer_options_change_physical_batching() {
 }
 
 #[test]
+fn adaptive_dictionary_writer_preserves_rows_and_selects_by_sampled_values() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("input.parquet");
+    let output = dir.path().join("output.parquet");
+    write_input(&input, 2_050);
+
+    let mut source = ParquetRowSource::open(&input, false).unwrap();
+    let mut sink = ParquetRowSink::create_with_options(
+        &output,
+        source.schema(),
+        false,
+        WriterOptions {
+            dictionary_policy: DictionaryPolicy::Adaptive,
+            ..WriterOptions::default()
+        },
+    )
+    .unwrap();
+    let mut page = vec![0u8; 1024 * 1024];
+    loop {
+        match source.fill_page(&mut page).unwrap() {
+            FillStatus::PageReady { used_bytes, .. } => {
+                sink.write_page(&page[..used_bytes]).unwrap()
+            }
+            FillStatus::Eof => break,
+            FillStatus::RowTooLarge { required_bytes } => {
+                panic!("unexpected required capacity {required_bytes}")
+            }
+        }
+    }
+    sink.close().unwrap();
+    assert_eq!(compare_parquet_files(&input, &output).unwrap().rows, 2_050);
+
+    let reader = SerializedFileReader::new(File::open(&output).unwrap()).unwrap();
+    let row_group = &reader.metadata().row_groups()[0];
+    let uses_dictionary = |name: &str| {
+        row_group
+            .columns()
+            .iter()
+            .find(|column| column.column_path().string() == name)
+            .unwrap()
+            .encodings()
+            .any(|encoding| format!("{encoding:?}").contains("DICTIONARY"))
+    };
+    assert!(!uses_dictionary("l_orderkey"));
+    assert!(uses_dictionary("l_linenumber"));
+    assert!(!uses_dictionary("l_comment"));
+}
+
+#[test]
 fn row_too_large_reports_exact_capacity_and_writer_is_poisoned() {
     let dir = tempdir().unwrap();
     let input = dir.path().join("input.parquet");

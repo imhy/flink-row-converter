@@ -62,6 +62,7 @@ case "${1:-all}" in
             --page-bytes 8388608 \
             --max-row-group-bytes 134217728
         run_case dictionary-off --page-bytes 8388608 --dictionary-policy off
+        run_case dictionary-adaptive --page-bytes 8388608 --dictionary-policy adaptive
         ;;
     confirm)
         run_case confirm-baseline-8m-1 --page-bytes 8388608

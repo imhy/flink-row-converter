@@ -96,6 +96,21 @@ class E2eBenchOptionsTest {
     }
 
     @Test
+    void acceptsAdaptiveDictionaryPolicy() {
+        E2eBench.Options options =
+                E2eBench.parseOptions(
+                        new String[] {
+                            "input.parquet",
+                            "output.parquet",
+                            "report.properties",
+                            "--lean",
+                            "--dictionary-policy",
+                            "adaptive"
+                        });
+        assertEquals("adaptive", options.pipelineOptions().dictionaryPolicy());
+    }
+
+    @Test
     void rejectsBadProfileCombinations() {
         assertThrows(
                 IllegalArgumentException.class,

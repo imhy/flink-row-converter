@@ -360,8 +360,9 @@ Measurement decisions:
 - read-ahead remains off because it regressed SF10 to 101.342 s through CPU
   competition even though it improved SF1;
 - dictionaries remain enabled because disabling them grew SF1 output 2.21x;
-- the name-based selective-dictionary prototype was removed rather than
-  shipping a `lineitem`-specific optimization;
+- the name-based selective-dictionary prototype was replaced by a bounded
+  value/type-driven sampler that never consults field names; it remains outside
+  the accepted default until benchmarked;
 - accepted SF10 profiler-off forks were 94.696, 94.736, and 99.968 seconds,
   median 94.736 seconds, 633,192 rows/s, CV 2.57%, with exact comparison of all
   59,986,052 rows in every fork.
@@ -379,7 +380,7 @@ The optimized codec is gated independently of the `lineitem` E2E workload:
 | Precise encoder zeroing | The complete generated matrix is encoded into both zero-filled and dirty `0xa5` pages and compared byte-for-byte through `usedBytes`; Java golden fixtures remain byte-identical. | Pass |
 | AVX2 fixed-width gather | Forced scalar and AVX2 decode the same generated pages to identical arrays for all supported types, null densities, and scalar tails. The AVX2-only gathered types are therefore checked together with scalar fallbacks. | Pass, performance rejected |
 | Page-scan consolidation | The malformed-page corpus still rejects envelope, flags, padding, fingerprint, RowKind, required-null, and variable-reference corruption; SF1 and all three SF10 forks pass exact comparison. | Pass |
-| Reader/writer/page/dictionary knobs | Every sweep case performs exact SF1 comparison. Policies are data-independent (`default` or `off`); the name-based selective prototype was removed. The accepted 1 MiB default passes all SF10 comparisons. | Pass |
+| Reader/writer/page/dictionary knobs | Every sweep case performs exact SF1 comparison. `default` and `off` remain available, while `adaptive` samples exact per-column values and selects dictionaries from an estimated-size rule independent of names. The sampler is tested with nullable, renamed arbitrary schemas; the accepted 1 MiB default passes all SF10 comparisons. | Pass; adaptive performance pending |
 | Two-page read-ahead | The Java lifecycle test verifies two source pages plus one sink page are allocated/freed and compares checksums/results. SF1 exact comparison passes; SF10 performance regresses, so the feature remains off. | Correct but rejected by performance |
 
 The Parquet source/sink still intentionally enforce the MVP `lineitem` schema

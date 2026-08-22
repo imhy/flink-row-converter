@@ -84,4 +84,20 @@ class E2eJobTest {
         assertEquals(3, LifecycleTracker.PAGE_ALLOCATIONS.get() - allocationsBefore);
         assertEquals(3, LifecycleTracker.PAGE_FREES.get() - freesBefore);
     }
+
+    @Test
+    void adaptiveDictionaryPolicyPreservesExactResultsAcrossJni() throws Exception {
+        Path input = temp.resolve("adaptive-input.parquet");
+        Path output = temp.resolve("adaptive-output.parquet");
+        NativeTestData.createInput(input);
+        PipelineOptions options =
+                new PipelineOptions(
+                        1024, 1024, 1 << 20, 1_048_576, 0, "adaptive", "scalar", false);
+        E2eJob.Result result =
+                E2eJob.run(input.toString(), output.toString(), 3, true, true, options);
+        assertEquals(3, result.rows());
+        assertEquals(result.javaSourceChecksum(), result.rustSourceChecksum());
+        assertEquals(result.javaSourceChecksum(), result.javaSinkChecksum());
+        assertEquals(result.javaSinkChecksum(), result.rustSinkChecksum());
+    }
 }
