@@ -32,8 +32,9 @@ This MVP has the following hard boundaries:
 - It has no Iceberg build, runtime, test, fixture, or data-generation dependency.
   The architecture design may be cited as provenance, but no command or manifest
   may require the Iceberg checkout.
-- Java dependencies are limited to the pinned Flink 2.4-SNAPSHOT modules and test
-  libraries. The Java data plane does not depend on Arrow Java.
+- Java dependencies are limited to published Apache Flink 2.3.0 modules, the
+  matching Hadoop/Parquet runtime dependencies, and test libraries. The Java
+  data plane does not depend on Arrow Java.
 - Rust dependencies are arrow-rs/parquet-rs, `jni`, and ordinary support crates.
 - The runtime target is Java 21 on little-endian Linux.
 
@@ -41,20 +42,21 @@ Validation targets:
 
 - **Smoke:** SF1, exactly 6,001,215 rows, with full byte/checksum and logical
   validation.
-- **Benchmark:** SF10, exactly 59,986,052 rows, with a lean timed run followed by
-  untimed logical validation and comparison with a lean pure-Rust baseline.
+- **Benchmark:** SF10, exactly 59,986,052 rows, with lean timed runs followed by
+  untimed logical validation, comparing pure Flink Java first and Flink+JNI
+  second in fresh JVMs.
 
 ## Pinned inputs and verified platform facts
 
 - Data generator: `tpchgen-cli` 2.0.2, installed with `--locked`.
-- Flink source baseline: 2.4-SNAPSHOT at commit
-  `fd5060787f8964f18e1e262e5a039e510a063fad`.
+- Flink release baseline: Apache Flink 2.3.0 from Maven Central. The MVP must not
+  require a Flink source checkout or locally installed snapshot.
 - `StreamExecutionEnvironment`, `DataStream`, and the legacy source API live in
   `flink-runtime` on this baseline.
 - `LocalExecutor` and its service-provider registration live in `flink-clients`;
   the local job therefore needs `flink-clients` at runtime.
-- `RowDataSerializer` and `InternalTypeInfo` live in
-  `flink-table-type-utils`.
+- `RowDataSerializer` and `InternalTypeInfo` are supplied by
+  `flink-table-runtime` in the published 2.3.0 artifacts.
 - Sink2 `WriterInitContext` exposes metrics, task information, and an input
   serializer, but no accumulator API. Sink statistics cannot be reported as
   `JobExecutionResult` accumulators by a plain Sink2 writer.
@@ -65,22 +67,23 @@ Validation targets:
 - `MemorySegmentFactory.allocateOffHeapUnsafeMemory` supplies the contiguous,
   synchronously borrowed page required by the JNI ABI.
 
-The Flink SNAPSHOT coordinate alone is not a reproducibility pin. README build
-instructions must record the commit above and the exact local Flink install
-command used to populate Maven.
+The published Flink 2.3.0 coordinate is the reproducibility pin. README build
+instructions must record that release and use the standard Maven dependency
+resolution path; no local Flink checkout or install step is allowed.
 
 ## Current state
 
 - `crates/flink-row-core` implements both codec directions, the versioned page
-  ABI, and the flat MVP schema. Its current 13 tests pass, including differential
-  byte parity with Flink's `RowDataSerializer.toBinaryRow()`.
-- `crates/flink-row-jni` is a placeholder.
-- `java/` builds with Java 21 and contains the differential fixture generator and
-  one passing JUnit test.
+  ABI, and the flat MVP schema, including differential byte parity tests against
+  Flink's `RowDataSerializer.toBinaryRow()`.
+- `crates/flink-row-jni` implements the panic-safe JNI surface and synchronized
+  generated-ID handle registry.
+- `java/` builds with Java 21 and contains the JNI source/sink job, the native
+  Flink Java Parquet baseline, benchmark drivers, and unit/integration tests.
 - The current manifests contain no Iceberg artifacts.
-- The existing SF1 and SF10 files validate the expected `lineitem` schema and row
-  counts, but they are not required inputs to the project after the standalone
-  generator procedure below is added.
+- The SF1 and SF10 files under `data/` validate the expected `lineitem` schema and
+  row counts. They remain ignored generated artifacts and can be recreated with
+  the standalone generator procedure below.
 
 ## Phase 0 — Standalone TPC-H data generation
 
@@ -284,10 +287,12 @@ Add the pinned Flink modules required by the job:
 - `flink-runtime`;
 - `flink-clients` for `LocalExecutor`;
 - `flink-table-common`;
-- `flink-table-type-utils`.
-
-Add `flink-streaming-java` only if compilation against the pinned commit proves a
-direct dependency is necessary.
+- `flink-table-runtime`;
+- `flink-streaming-java`;
+- `flink-connector-files`, `flink-hadoop-fs`, and `flink-parquet` for the pure
+  Java baseline;
+- Hadoop 2.10.2 `hadoop-common` and `hadoop-mapreduce-client-core`, matching the
+  Flink 2.3.0 Parquet POM.
 
 `NativeRowCodec` loads an absolute library path from the required
 `flink.row.jni.path` system property via `System.load`. Validate the file and make
@@ -450,12 +455,16 @@ The reported performance run is `--lean`. Record:
 - input Parquet MiB divided by wall time;
 - uncompressed row-payload MiB divided by wall time;
 - page size, Arrow read batch size, Parquet writer properties, JVM options, CPU,
-  architecture, Java version, Rust profile, Flink commit, and generator metadata.
+  architecture, Java version, Rust profile, Flink release, and generator metadata.
 
-Compare it with a lean pure-Rust source-to-sink baseline using the same page size,
-read batch size, writer properties, and with per-page logical equality/checksums
-disabled. The existing `parquet_roundtrip` number is historical context only; it
-is not a like-for-like baseline until the extra per-page verification is removed.
+Run a pure Flink Java baseline first in a fresh JVM using Flink's vectorized
+Parquet input format and RowData Parquet `FileSink`, then run Flink+JNI in a fresh
+JVM. Match input, schema, one source, one sink, rebalance edge, object reuse,
+1,024-row batches, warm-up count, and uncompressed output. Record physical
+Parquet encoding and output-size differences explicitly; Flink Java's fixed-byte
+decimal representation is not byte-for-byte equivalent to the JNI writer's
+INT64 decimal representation. Keep the pure-Rust pipeline only as an optional
+diagnostic, not the primary baseline.
 
 ## Build and test wiring
 

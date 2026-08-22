@@ -50,6 +50,7 @@ public final class E2eBench {
         long compareNanos = System.nanoTime() - compareStarted;
 
         Properties values = new Properties();
+        values.setProperty("implementation", "flink-jni-rust");
         values.setProperty("mode", validation ? "validation" : "lean");
         values.setProperty("warmups", Integer.toString(warmups));
         values.setProperty("input", input.toString());
@@ -91,7 +92,7 @@ public final class E2eBench {
         values.setProperty("sourceParallelism", "1");
         values.setProperty("sinkParallelism", "1");
         values.setProperty("flinkVersion", EnvironmentInformation.getVersion());
-        values.setProperty("flinkCommit", "fd5060787f8964f18e1e262e5a039e510a063fad");
+        values.setProperty("flinkRelease", EnvironmentInformation.getVersion());
         values.setProperty("generatorVersion", "tpchgen-cli 2.0.2");
         values.setProperty("rustProfile", "release");
         values.setProperty("javaVersion", System.getProperty("java.version"));

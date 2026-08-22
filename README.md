@@ -16,8 +16,9 @@ Linux with Java 21.
   independent logical comparator.
 - `crates/flink-row-jni`: panic-safe JNI surface and synchronized generated-ID
   handle registry. Native pointers are never exposed as handles.
-- `java`: Flink source and Sink v2 adapter, local-job driver, self-contained
-  MiniCluster tests, SF1 Failsafe test, and SF10 benchmark driver.
+- `java`: JNI source and Sink v2 adapter, native Flink Java Parquet baseline,
+  local-job drivers, self-contained MiniCluster tests, SF1 Failsafe test, and
+  SF10 benchmark drivers.
 
 The Flink source and sink each run at parallelism 1. A `rebalance()` edge keeps
 them as separate vertices so row serialization and buffer ownership are tested
@@ -25,15 +26,9 @@ over a real network edge while the environment parallelism remains 2.
 
 ## Prerequisites
 
-This project is validated against Flink commit
-`fd5060787f8964f18e1e262e5a039e510a063fad` (`2.4-SNAPSHOT`). Install the local
-artifacts once:
-
-```bash
-cd ../flink
-./mvnw -pl flink-clients,flink-table/flink-table-type-utils -am \
-  -DskipTests -Dfast -Pskip-webui-build install
-```
+This project is validated against the published Apache Flink 2.3.0 release.
+Maven resolves all Flink artifacts from Maven Central; no Flink source checkout
+or locally installed snapshot is required.
 
 Rust/Cargo, Maven, Java 21, and `tpchgen-cli` 2.0.2 must be on `PATH`.
 
@@ -90,7 +85,7 @@ The profile is explicit and fails if the input is missing:
 ```bash
 cd java
 mvn -Pe2e \
-  -Dflink.row.e2e.input=/absolute/path/data/tpch_sf1/lineitem.parquet \
+  -Dflink.row.e2e.input=../data/tpch_sf1/lineitem.parquet \
   verify
 ```
 
@@ -111,26 +106,39 @@ mvn dependency:build-classpath \
   -Dmdep.outputFile=target/runtime-classpath.txt
 
 FRC_RUNTIME_CP="$(tr -d '\n' < target/runtime-classpath.txt)"
+
+# Run the pure Flink Java baseline first.
+java \
+  -cp "target/classes:$FRC_RUNTIME_CP" \
+  io.flinkrow.converter.PureJavaBench \
+  ../data/tpch_sf10/lineitem.parquet \
+  target/e2e/lineitem-sf10-java-output \
+  ../benchmark-sf10-java.properties \
+  1
+
+# Then run the JNI implementation in a fresh JVM.
 java \
   -Dflink.row.jni.path="$(cd .. && pwd)/target/release/libflink_row_jni.so" \
   -cp "target/classes:$FRC_RUNTIME_CP" \
   io.flinkrow.converter.E2eBench \
-  /absolute/path/data/tpch_sf10/lineitem.parquet \
+  ../data/tpch_sf10/lineitem.parquet \
   target/e2e/lineitem-sf10-output.parquet \
   ../benchmark-sf10.properties \
-  --lean 0
+  --lean 1
 ```
 
 `--lean` disables Java and Rust payload checksums only inside the timed job.
 The driver still requires exactly 59,986,052 rows and runs the independent
 logical comparator after timing. Use `--validation` for the checksum-enabled
-diagnostic mode. The final numeric argument is the warm-up count.
+diagnostic mode. The final numeric argument is the warm-up count. The pure-Java
+baseline uses Flink's vectorized `ParquetColumnarRowInputFormat` and
+`ParquetRowDataBuilder`/`FileSink`, with no JNI or Rust in its timed job.
 
-Run the same page pipeline without Flink for a lean baseline:
+For an optional standalone-Rust diagnostic, run:
 
 ```bash
 ../target/release/examples/parquet_roundtrip \
-  /absolute/path/data/tpch_sf10/lineitem.parquet \
+  ../data/tpch_sf10/lineitem.parquet \
   target/e2e/lineitem-sf10-rust-baseline.parquet \
   --lean
 ```
@@ -138,10 +146,10 @@ Run the same page pipeline without Flink for a lean baseline:
 ## Recorded SF1/SF10 validation (2026-08-22)
 
 Environment: Intel Core i5-10210U, 4 cores/8 threads, 15 GiB RAM, Linux
-7.0.0-29-generic, Java 21.0.11, Rust/Cargo 1.96.0, Flink 2.4-SNAPSHOT at
-the pinned commit, and `tpchgen-cli 2.0.2`. The reported SF10 Flink pass used
-one full warm-up; the Rust pass followed full-file validation runs on the same
-machine.
+7.0.0-29-generic, Java 21.0.11, Rust/Cargo 1.96.0, Apache Flink 2.3.0, and
+`tpchgen-cli 2.0.2`. Both reported SF10 paths ran in fresh JVMs with one full
+warm-up, environment parallelism 2, source/sink parallelism 1, object reuse,
+a rebalance network edge, 1,024-row read batches, and uncompressed output.
 
 Generator artifacts:
 
@@ -154,17 +162,24 @@ SF1 validation passed all four checksum comparisons with unsigned checksum
 `463504044500503342`, 135 pages, and 1,080,876,768 row-payload bytes. The
 independent comparator checked all 6,001,215 rows.
 
-SF10 lean results (8 MiB pages, 1,346 pages, 10,804,510,400 payload bytes):
+SF10 lean results:
 
-| Path | Timed duration | Rows/s | Peak RSS | Post-run logical comparison |
-|---|---:|---:|---:|---:|
-| Flink local source → network edge → sink | 136.856 s | 438,315 | 715,419,648 B | 59,986,052 rows |
-| Sequential Rust page pipeline | 129.291 s | 463,961 | 128,335,872 B | 59,986,052 rows |
+| Path | Timed duration | Rows/s | Peak RSS | Output bytes | Logical comparison |
+|---|---:|---:|---:|---:|---:|
+| Pure Flink Java Parquet | 150.288 s | 399,141 | 1,651,064,832 B | 5,227,425,001 | 59,986,052 rows |
+| Flink + JNI/Rust pages | 113.964 s | 526,360 | 763,490,304 B | 3,817,257,539 | 59,986,052 rows |
 
-The Flink report also records 29.821 s native source fill time, 101.404 s source
-collect time, 2.872 s sink copy time, 78.226 s sink JNI/write time, and 64.851 s
-for the untimed comparator. Timed input and uncompressed payload throughput were
-17.747 MiB/s and 75.291 MiB/s. It pins 1,024-row Arrow read batches and Parquet
-59.2 defaults (uncompressed output, 1,048,576-row maximum row groups).
-Machine-readable values are in
-`benchmark-sf10.properties`.
+Against pure Flink Java, the JNI path completed 24.17% sooner, delivered 31.87%
+more rows/s, and reduced peak RSS by 53.76%. Its timed input throughput was
+21.312 MiB/s versus 16.161 MiB/s. The untimed comparators took 34.950 s for JNI
+and 38.089 s for Java.
+
+The output byte counts are not equivalent: Flink Java writes compact decimals as
+`FIXED_LEN_BYTE_ARRAY` with 128 MiB row groups, while the JNI writer preserves
+the input's `INT64` decimal representation and caps row groups at 1,048,576
+rows. Both outputs are required/non-nullable, uncompressed, and logically equal,
+but part of the JNI throughput advantage reflects writing 27.0% fewer bytes.
+The JNI run used 1,346 8 MiB pages carrying 10,804,510,400 row-payload bytes and
+records 32.454 s native source fill, 78.438 s source collect, 2.476 s sink copy,
+and 61.605 s sink JNI/write time. Machine-readable results are in
+`benchmark-sf10-java.properties` and `benchmark-sf10.properties`.
