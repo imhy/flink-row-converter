@@ -222,9 +222,11 @@ For an optional standalone-Rust diagnostic, run:
 
 Environment: Intel Core i5-10210U, 4 cores/8 threads, 15 GiB RAM, Linux
 7.0.0-29-generic, Java 21.0.11, Rust/Cargo 1.96.0, Apache Flink 2.3.0, and
-`tpchgen-cli 2.0.2`. Both reported SF10 paths ran in fresh JVMs with one full
-warm-up, environment parallelism 2, source/sink parallelism 1, object reuse,
-a rebalance network edge, 1,024-row read batches, and uncompressed output.
+`tpchgen-cli 2.0.2`. Every SF10 fork ran in a fresh JVM with one full warm-up,
+environment parallelism 2, source/sink parallelism 1, object reuse, a rebalance
+network edge, 1,024-row read batches, and uncompressed output. The optimized
+row below reports the median of three accepted forks; the two baselines are the
+previously recorded single runs.
 
 Generator artifacts:
 
@@ -242,18 +244,20 @@ SF10 lean results:
 | Path | Timed duration | Rows/s | Peak RSS | Output bytes | Logical comparison |
 |---|---:|---:|---:|---:|---:|
 | Pure Flink Java Parquet | 150.288 s | 399,141 | 1,651,064,832 B | 5,227,425,001 | 59,986,052 rows |
-| Flink + JNI/Rust pages | 113.964 s | 526,360 | 763,490,304 B | 3,817,257,539 | 59,986,052 rows |
+| Original Flink + JNI/Rust pages | 113.964 s | 526,360 | 763,490,304 B | 3,817,257,539 | 59,986,052 rows |
+| **Optimized Flink + JNI/Rust pages** | **94.736 s median** | **633,192** | **680,484,864 B median** | **3,817,332,509** | **59,986,052 rows** |
 
-Against pure Flink Java, the JNI path completed 24.17% sooner, delivered 31.87%
-more rows/s, and reduced peak RSS by 53.76%. Its timed input throughput was
-21.312 MiB/s versus 16.161 MiB/s. The untimed comparators took 34.950 s for JNI
-and 38.089 s for Java.
+Against pure Flink Java, the original JNI path completed 24.17% sooner and the
+optimized median completed 36.96% sooner. The optimized path delivered 58.64%
+more rows/s and reduced median peak RSS by 58.78% versus Java. The original JNI
+timed input throughput was 21.312 MiB/s versus 16.161 MiB/s for Java; the
+optimized median reached 25.648 MiB/s.
 
 The output byte counts are not equivalent: Flink Java writes compact decimals as
 `FIXED_LEN_BYTE_ARRAY` with 128 MiB row groups, while the JNI writer preserves
 the input's `INT64` decimal representation and caps row groups at 1,048,576
-rows. Both outputs are required/non-nullable, uncompressed, and logically equal,
-but part of the JNI throughput advantage reflects writing 27.0% fewer bytes.
+rows. All three outputs are required/non-nullable, uncompressed, and logically
+equal, but part of the JNI throughput advantage reflects writing fewer bytes.
 That original JNI run used 1,346 8 MiB pages carrying 10,804,510,400
 row-payload bytes and recorded 32.454 s native source fill, 78.438 s source
 collect, 2.476 s sink copy, and 61.605 s sink JNI/write time.
