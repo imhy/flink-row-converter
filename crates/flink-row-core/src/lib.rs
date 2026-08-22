@@ -16,5 +16,5 @@ pub mod parquet_pipeline;
 
 pub use encode::PageBuilder;
 pub use error::CodecError;
-pub use plan::FlinkRowCodec;
+pub use plan::{FlinkRowCodec, KernelMode};
 pub use schema::{Field, FieldType, RowSchema};

@@ -12,8 +12,8 @@ Linux with Java 21.
 ## Components
 
 - `crates/flink-row-core`: strict schema descriptor, Arrow/BinaryRow codec,
-  append-capable 8 MiB pages, stateful Parquet reader/writer, checksums, and an
-  independent logical comparator.
+  append-capable configurable pages (1 MiB default), stateful Parquet
+  reader/writer, checksums, and an independent logical comparator.
 - `crates/flink-row-jni`: panic-safe JNI surface and synchronized generated-ID
   handle registry. Native pointers are never exposed as handles.
 - `java`: JNI source and Sink v2 adapter, native Flink Java Parquet baseline,
@@ -68,6 +68,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test -p flink-row-core --no-default-features --lib --tests
+cargo bench -p flink-row-core --bench codec --no-run
 
 cd java
 mvn test
@@ -134,6 +135,63 @@ diagnostic mode. The final numeric argument is the warm-up count. The pure-Java
 baseline uses Flink's vectorized `ParquetColumnarRowInputFormat` and
 `ParquetRowDataBuilder`/`FileSink`, with no JNI or Rust in its timed job.
 
+The optimized defaults use 1 MiB pages, 1,024-row reader/writer batches,
+default Parquet dictionaries, the portable scalar kernel selected by `auto`,
+and synchronous source fill. Benchmark-only overrides support:
+
+```text
+--reader-batch-rows N
+--writer-batch-rows N
+--page-bytes N
+--max-row-group-rows N
+--max-row-group-bytes N
+--dictionary-policy default|off
+--kernel scalar|auto|avx2
+--read-ahead true|false
+```
+
+These are schema-generic implementations, not `lineitem` shortcuts. Tests cover
+required and nullable instances of every supported type across null-free,
+all-null, dense, and sparse validity patterns; variable-width boundaries;
+malformed pages; reused-page byte parity; null-bitmap word boundaries; and
+scalar versus AVX2 tails. Nullable data builds real Arrow validity state;
+validity is elided only for required or provably all-valid columns. `lineitem`
+remains the end-to-end workload, not a codec specialization.
+
+### Profiling the measured job
+
+Build the symbolized profiling library without changing the portable release
+artifact, load async-profiler as an idle external agent, and select a mode:
+
+```bash
+../scripts/build-profiling-native.sh
+
+java \
+  -agentpath:/home/svs/app/async-profiler-4.4-5fbbaf2-linux-x64/lib/libasyncProfiler.so \
+  -Dflink.row.jni.path="$(cd .. && pwd)/target/profiling/libflink_row_jni.so" \
+  -cp "target/classes:$FRC_RUNTIME_CP" \
+  io.flinkrow.converter.E2eBench \
+  ../data/tpch_sf10/lineitem.parquet \
+  target/e2e/profile-output.parquet \
+  target/profiles/profile.properties \
+  --lean 1 --profile async-cpu \
+  --profile-out target/profiles/cpu.html
+
+../scripts/flame-top.py --top 30 target/profiles/cpu.html
+../scripts/flame-top.py --callers 'memmove|memcpy' target/profiles/cpu.html
+```
+
+Other modes are `async-alloc` and `native-mem`. Recording starts after all
+warm-ups and stops before the independent comparator. Profile failures are
+reported but do not invalidate an otherwise correct timing run. Profiles are
+for attribution only. For counter diagnostics around an unprofiled fork, use:
+
+```bash
+perf stat \
+  -e task-clock,cycles,instructions,branches,branch-misses,cache-misses,context-switches \
+  java ...
+```
+
 For an optional standalone-Rust diagnostic, run:
 
 ```bash
@@ -179,7 +237,54 @@ The output byte counts are not equivalent: Flink Java writes compact decimals as
 the input's `INT64` decimal representation and caps row groups at 1,048,576
 rows. Both outputs are required/non-nullable, uncompressed, and logically equal,
 but part of the JNI throughput advantage reflects writing 27.0% fewer bytes.
-The JNI run used 1,346 8 MiB pages carrying 10,804,510,400 row-payload bytes and
-records 32.454 s native source fill, 78.438 s source collect, 2.476 s sink copy,
-and 61.605 s sink JNI/write time. Machine-readable results are in
+That original JNI run used 1,346 8 MiB pages carrying 10,804,510,400
+row-payload bytes and recorded 32.454 s native source fill, 78.438 s source
+collect, 2.476 s sink copy, and 61.605 s sink JNI/write time.
+
+## Optimized SF10 result (2026-08-22)
+
+The accepted configuration uses the schema-generic scalar implementation,
+1 MiB pages, default dictionaries, and no read-ahead. Three fresh profiler-off
+JVM forks, each with one full warm-up and an exact 59,986,052-row comparison,
+produced:
+
+| Metric | Result |
+|---|---:|
+| Timed forks | 94.696 s, 94.736 s, 99.968 s |
+| Median (min/max) | 94.736 s (94.696/99.968 s) |
+| Runtime CV | 2.57% |
+| Median throughput | 633,192 rows/s |
+| Median peak RSS | 680,484,864 B |
+| Output bytes | 3,817,332,509 |
+
+The median is 16.87% faster than the previous 113.964 s JNI result and 36.96%
+faster than the 150.288 s pure Flink Java baseline. Throughput is 58.64% above
+Java, while median peak RSS is 58.78% below Java. Output size and logical data
+remain unchanged relative to the previous JNI writer policy.
+
+The main accepted changes remove Java payload rescans, validate/decode each
+native page envelope once, transpose arbitrary-schema null state in one
+row-major pass, prepare Arrow batches once across page boundaries, precisely
+zero only unwritten row bytes, and use the measured 1 MiB page size.
+
+Rejected/optional experiments remain explicit:
+
+- forced AVX2 was slower than scalar on the 32,768-row `lineitem` Criterion
+  shape (13.208 ms versus 12.902 ms), so `auto` selects scalar;
+- two-page read-ahead helped SF1 but regressed SF10 to 101.342 s through CPU
+  contention, so it remains disabled;
+- disabling all dictionaries improved SF1 throughput but grew output from
+  372 MB to 821 MB (2.21x), so it is exposed as a storage/speed trade-off and
+  is not the default;
+- 8K/32K reader/writer batches, larger pages, and the tested row-group changes
+  did not beat the accepted configuration. A prototype selective-dictionary
+  policy was discarded because it encoded `lineitem` column names instead of a
+  generally applicable decision rule.
+
+The optimized CPU reprofile is in the ignored local artifact
+`java/target/profiles/opt-sf10-cpu.html`. The eliminated Java payload scans and
+duplicate Rust page scan no longer appear; decoder self time fell from 16.01%
+to 5.02%. The new leading frame is Parquet dictionary interning at 11.36%,
+which is deliberately retained because disabling dictionaries more than doubles
+the output size. Machine-readable accepted results are in
 `benchmark-sf10-java.properties` and `benchmark-sf10.properties`.

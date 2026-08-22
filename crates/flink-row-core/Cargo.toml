@@ -17,7 +17,12 @@ thiserror = "2"
 parquet = { version = "59.2", features = ["arrow"], optional = true }
 
 [dev-dependencies]
+criterion = "0.5"
 tempfile = "3"
+
+[[bench]]
+name = "codec"
+harness = false
 
 [[example]]
 name = "inspect_schema"

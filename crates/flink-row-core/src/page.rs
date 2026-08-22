@@ -59,6 +59,16 @@ pub struct PageInfo {
     pub schema_fingerprint: u64,
 }
 
+/// A page whose header, fingerprint, row envelopes, and padding have been
+/// validated. Internal consumers pass this value onward instead of scanning
+/// the same page again.
+pub(crate) struct ValidatedPage<'a> {
+    pub info: PageInfo,
+    pub rows: Vec<&'a [u8]>,
+    #[cfg_attr(not(feature = "parquet"), allow(dead_code))]
+    pub payload_bytes: u64,
+}
+
 pub const FNV1A64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -174,6 +184,17 @@ pub fn row_payloads(
     fixed_bytes: usize,
     expected_fingerprint: u64,
 ) -> Result<(PageInfo, Vec<&[u8]>)> {
+    let validated = validate_page(page, fixed_bytes, expected_fingerprint)?;
+    Ok((validated.info, validated.rows))
+}
+
+/// Validate a page once and retain the parsed row payload slices for the
+/// decoder, checksum, and accounting paths.
+pub(crate) fn validate_page(
+    page: &[u8],
+    fixed_bytes: usize,
+    expected_fingerprint: u64,
+) -> Result<ValidatedPage<'_>> {
     let info = inspect_page(page)?;
     if info.schema_fingerprint != expected_fingerprint {
         return Err(CodecError::FingerprintMismatch {
@@ -189,6 +210,7 @@ pub fn row_payloads(
         )));
     }
     let mut payloads = Vec::with_capacity(info.row_count);
+    let mut payload_bytes = 0u64;
     let mut cursor = PAGE_HEADER_BYTES;
     for row in 0..info.row_count {
         let length = get_u32(page, cursor) as usize;
@@ -222,6 +244,9 @@ pub fn row_payloads(
             )));
         }
         payloads.push(&page[payload_start..payload_start + length]);
+        payload_bytes = payload_bytes
+            .checked_add(length as u64)
+            .ok_or_else(|| CodecError::InvalidPage("page payload byte count overflow".into()))?;
         cursor = record_end;
     }
     if cursor != info.used_bytes {
@@ -230,7 +255,11 @@ pub fn row_payloads(
             info.used_bytes
         )));
     }
-    Ok((info, payloads))
+    Ok(ValidatedPage {
+        info,
+        rows: payloads,
+        payload_bytes,
+    })
 }
 
 pub fn fnv1a64_update(mut checksum: u64, bytes: &[u8]) -> u64 {

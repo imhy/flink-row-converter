@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use arrow_array::{Date32Array, Decimal128Array, Int32Array, Int64Array, RecordBatch, StringArray};
 use flink_row_core::parquet_pipeline::{
-    compare_parquet_files, FillStatus, ParquetRowSink, ParquetRowSource,
+    compare_parquet_files, DictionaryPolicy, FillStatus, ParquetRowSink, ParquetRowSource,
+    ReaderOptions, WriterOptions,
 };
-use flink_row_core::{FlinkRowCodec, PageBuilder, RowSchema};
+use flink_row_core::{FlinkRowCodec, KernelMode, PageBuilder, RowSchema};
 use parquet::arrow::ArrowWriter;
+use parquet::file::reader::{FileReader, SerializedFileReader};
 use tempfile::tempdir;
 
 fn lineitem_batch(rows: usize) -> RecordBatch {
@@ -105,6 +107,16 @@ fn page_builder_appends_multiple_batches_before_one_commit() {
     assert_eq!(builder.append_batch(&second, 0).unwrap(), 3);
     let built = builder.finish().unwrap();
     assert_eq!(built.row_count, 5);
+    let (_, payloads) = flink_row_core::page::row_payloads(
+        &page[..built.used_bytes],
+        codec.fixed_part_bytes(),
+        codec.schema_fingerprint(),
+    )
+    .unwrap();
+    assert_eq!(
+        built.payload_bytes,
+        payloads.iter().map(|payload| payload.len() as u64).sum()
+    );
     assert_eq!(codec.decode_page(&page).unwrap().num_rows(), 5);
 }
 
@@ -146,6 +158,62 @@ fn streaming_source_sink_handles_batch_and_page_boundaries() {
     assert_eq!(source_stats.payload_bytes, sink_stats.payload_bytes);
     assert_eq!(Some(source_checksum), sink_stats.checksum);
     assert_eq!(compare_parquet_files(&input, &output).unwrap().rows, 2_050);
+}
+
+#[test]
+fn configured_reader_and_writer_options_change_physical_batching() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("input.parquet");
+    let output = dir.path().join("output.parquet");
+    write_input(&input, 2_050);
+
+    let mut source = ParquetRowSource::open_with_options(
+        &input,
+        false,
+        ReaderOptions {
+            batch_rows: 2_048,
+            kernel_mode: KernelMode::Scalar,
+        },
+    )
+    .unwrap();
+    let mut sink = ParquetRowSink::create_with_options(
+        &output,
+        source.schema(),
+        false,
+        WriterOptions {
+            batch_rows: 8_192,
+            max_row_group_rows: 1_000,
+            max_row_group_bytes: 0,
+            dictionary_policy: DictionaryPolicy::Off,
+            kernel_mode: KernelMode::Scalar,
+        },
+    )
+    .unwrap();
+    let mut page = vec![0u8; 1024 * 1024];
+    loop {
+        match source.fill_page(&mut page).unwrap() {
+            FillStatus::PageReady { used_bytes, .. } => {
+                sink.write_page(&page[..used_bytes]).unwrap()
+            }
+            FillStatus::Eof => break,
+            FillStatus::RowTooLarge { required_bytes } => {
+                panic!("unexpected required capacity {required_bytes}")
+            }
+        }
+    }
+    assert_eq!(source.stats().input_batches, 2);
+    sink.close().unwrap();
+    assert_eq!(compare_parquet_files(&input, &output).unwrap().rows, 2_050);
+
+    let reader = SerializedFileReader::new(File::open(&output).unwrap()).unwrap();
+    assert_eq!(reader.metadata().num_row_groups(), 3);
+    for row_group in reader.metadata().row_groups() {
+        for column in row_group.columns() {
+            assert!(!column
+                .encodings()
+                .any(|encoding| format!("{encoding:?}").contains("DICTIONARY")));
+        }
+    }
 }
 
 #[test]

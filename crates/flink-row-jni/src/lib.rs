@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use flink_row_core::page;
-use flink_row_core::parquet_pipeline::{FillStatus, ParquetRowSink, ParquetRowSource};
-use flink_row_core::RowSchema;
+use flink_row_core::parquet_pipeline::{
+    DictionaryPolicy, FillStatus, ParquetRowSink, ParquetRowSource, ReaderOptions, WriterOptions,
+};
+use flink_row_core::{KernelMode, RowSchema};
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_VERSION_1_8};
 use jni::{JNIEnv, JavaVM};
@@ -181,15 +183,32 @@ pub extern "system" fn JNI_OnLoad(_vm: JavaVM, _reserved: *mut c_void) -> jint {
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_flinkrow_converter_NativeRowCodec_openReader(
+pub extern "system" fn Java_io_flinkrow_converter_NativeRowCodec_openReaderConfigured(
     env: JNIEnv,
     _class: JClass,
     parquet_path: JString,
     validation: jboolean,
+    batch_rows: jint,
+    kernel_mode: JString,
 ) -> jlong {
     boundary(env, |env| {
+        if batch_rows <= 0 {
+            return Err(format!(
+                "reader batch rows must be positive, got {batch_rows}"
+            ));
+        }
         let path = java_string(env, parquet_path)?;
-        let reader = ParquetRowSource::open(&path, validation != 0).map_err(|e| e.to_string())?;
+        let kernel_mode =
+            KernelMode::parse(&java_string(env, kernel_mode)?).map_err(|e| e.to_string())?;
+        let reader = ParquetRowSource::open_with_options(
+            &path,
+            validation != 0,
+            ReaderOptions {
+                batch_rows: batch_rows as usize,
+                kernel_mode,
+            },
+        )
+        .map_err(|e| e.to_string())?;
         insert(Resource::Reader(reader), HandleKind::Reader)
     })
 }
@@ -255,6 +274,21 @@ pub extern "system" fn Java_io_flinkrow_converter_NativeRowCodec_readerChecksum(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_flinkrow_converter_NativeRowCodec_readerPayloadBytes(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jlong {
+    boundary(env, |_env| {
+        let entry = lookup(handle, HandleKind::Reader)?;
+        with_resource(&entry, |resource| match resource {
+            Resource::Reader(reader) => Ok(reader.stats().payload_bytes as jlong),
+            Resource::Writer(_) => Err("internal reader handle type mismatch".into()),
+        })
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_flinkrow_converter_NativeRowCodec_closeReader(
     env: JNIEnv,
     _class: JClass,
@@ -270,20 +304,45 @@ pub extern "system" fn Java_io_flinkrow_converter_NativeRowCodec_closeReader(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_flinkrow_converter_NativeRowCodec_openWriter(
+pub extern "system" fn Java_io_flinkrow_converter_NativeRowCodec_openWriterConfigured(
     env: JNIEnv,
     _class: JClass,
     parquet_path: JString,
     schema_descriptor: JString,
     validation: jboolean,
+    batch_rows: jint,
+    max_row_group_rows: jint,
+    max_row_group_bytes: jlong,
+    dictionary_policy: JString,
+    kernel_mode: JString,
 ) -> jlong {
     boundary(env, |env| {
+        if batch_rows <= 0 || max_row_group_rows <= 0 || max_row_group_bytes < 0 {
+            return Err(format!(
+                "invalid writer options: batchRows={batch_rows}, maxRowGroupRows={max_row_group_rows}, maxRowGroupBytes={max_row_group_bytes}"
+            ));
+        }
         let path = java_string(env, parquet_path)?;
         let descriptor = java_string(env, schema_descriptor)?;
+        let dictionary_policy = DictionaryPolicy::parse(&java_string(env, dictionary_policy)?)
+            .map_err(|e| e.to_string())?;
+        let kernel_mode =
+            KernelMode::parse(&java_string(env, kernel_mode)?).map_err(|e| e.to_string())?;
         let schema = RowSchema::parse_descriptor(&descriptor).map_err(|e| e.to_string())?;
         schema.validate_lineitem().map_err(|e| e.to_string())?;
-        let writer =
-            ParquetRowSink::create(&path, &schema, validation != 0).map_err(|e| e.to_string())?;
+        let writer = ParquetRowSink::create_with_options(
+            &path,
+            &schema,
+            validation != 0,
+            WriterOptions {
+                batch_rows: batch_rows as usize,
+                max_row_group_rows: max_row_group_rows as usize,
+                max_row_group_bytes: max_row_group_bytes as usize,
+                dictionary_policy,
+                kernel_mode,
+            },
+        )
+        .map_err(|e| e.to_string())?;
         insert(Resource::Writer(writer), HandleKind::Writer)
     })
 }

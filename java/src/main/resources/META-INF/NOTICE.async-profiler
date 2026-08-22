@@ -1,0 +1,10 @@
+This product contains a modified, minimal subset of the async-profiler Java API.
+
+Copyright The async-profiler authors.
+Upstream project: https://github.com/async-profiler/async-profiler
+License: Apache License 2.0 (see LICENSE.async-profiler)
+
+Only the one.profiler.AsyncProfiler and AsyncProfilerMXBean API surface needed
+to control an externally supplied async-profiler agent is included. The files
+were reduced for flink-row-converter; no async-profiler native library or other
+runtime component is redistributed.

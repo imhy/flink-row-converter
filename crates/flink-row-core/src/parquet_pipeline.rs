@@ -8,12 +8,71 @@ use std::time::Instant;
 use arrow_array::{RecordBatch, RecordBatchReader};
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
 
+use crate::encode::PreparedBatch;
 use crate::error::{CodecError, Result};
 use crate::page::{self, FNV1A64_OFFSET};
-use crate::{FlinkRowCodec, PageBuilder, RowSchema};
+use crate::{FlinkRowCodec, KernelMode, PageBuilder, RowSchema};
 
 pub const READER_BATCH_ROWS: usize = 1024;
+pub const WRITER_BATCH_ROWS: usize = 1024;
+pub const WRITER_MAX_ROW_GROUP_ROWS: usize = 1_048_576;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictionaryPolicy {
+    Default,
+    Off,
+}
+
+impl DictionaryPolicy {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "default" => Ok(Self::Default),
+            "off" => Ok(Self::Off),
+            _ => Err(CodecError::InvalidState(format!(
+                "invalid dictionary policy {value:?}; expected default or off"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaderOptions {
+    pub batch_rows: usize,
+    pub kernel_mode: KernelMode,
+}
+
+impl Default for ReaderOptions {
+    fn default() -> Self {
+        Self {
+            batch_rows: READER_BATCH_ROWS,
+            kernel_mode: KernelMode::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriterOptions {
+    pub batch_rows: usize,
+    pub max_row_group_rows: usize,
+    /// Zero disables the estimated encoded-byte flush threshold.
+    pub max_row_group_bytes: usize,
+    pub dictionary_policy: DictionaryPolicy,
+    pub kernel_mode: KernelMode,
+}
+
+impl Default for WriterOptions {
+    fn default() -> Self {
+        Self {
+            batch_rows: WRITER_BATCH_ROWS,
+            max_row_group_rows: WRITER_MAX_ROW_GROUP_ROWS,
+            max_row_group_bytes: 0,
+            dictionary_policy: DictionaryPolicy::Default,
+            kernel_mode: KernelMode::Auto,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FillStatus {
@@ -44,6 +103,7 @@ pub struct ParquetRowSource {
     codec: FlinkRowCodec,
     descriptor: String,
     current_batch: Option<RecordBatch>,
+    current_prepared: Option<PreparedBatch>,
     next_row: usize,
     exhausted: bool,
     validation: bool,
@@ -53,6 +113,19 @@ pub struct ParquetRowSource {
 
 impl ParquetRowSource {
     pub fn open(path: impl AsRef<Path>, validation: bool) -> Result<Self> {
+        Self::open_with_options(path, validation, ReaderOptions::default())
+    }
+
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        validation: bool,
+        options: ReaderOptions,
+    ) -> Result<Self> {
+        if options.batch_rows == 0 {
+            return Err(CodecError::InvalidState(
+                "reader batch rows must be positive".into(),
+            ));
+        }
         let path = path.as_ref();
         let file = File::open(path).map_err(|error| {
             CodecError::InvalidState(format!("failed to open {}: {error}", path.display()))
@@ -68,12 +141,13 @@ impl ParquetRowSource {
             CodecError::UnsupportedSchema(format!("{}: {error}", path.display()))
         })?;
         let descriptor = schema.descriptor();
-        let codec = FlinkRowCodec::new(schema)?;
+        let codec = FlinkRowCodec::new_with_kernel_mode(schema, options.kernel_mode)?;
         Ok(Self {
-            reader: builder.with_batch_size(READER_BATCH_ROWS).build()?,
+            reader: builder.with_batch_size(options.batch_rows).build()?,
             codec,
             descriptor,
             current_batch: None,
+            current_prepared: None,
             next_row: 0,
             exhausted: false,
             validation,
@@ -110,6 +184,7 @@ impl ParquetRowSource {
                         if batch.num_rows() == 0 {
                             continue;
                         }
+                        self.current_prepared = Some(self.codec.prepare_batch(&batch)?);
                         self.current_batch = Some(batch);
                         self.next_row = 0;
                     }
@@ -122,7 +197,8 @@ impl ParquetRowSource {
 
             let appended = {
                 let batch = self.current_batch.as_ref().expect("batch loaded");
-                match builder.append_batch(batch, self.next_row) {
+                let prepared = self.current_prepared.as_ref().expect("batch prepared");
+                match builder.append_prepared_batch(batch, self.next_row, prepared) {
                     Ok(count) => count,
                     Err(CodecError::RowTooLarge { size, .. }) => {
                         self.stats.fill_nanos = self
@@ -144,6 +220,7 @@ impl ParquetRowSource {
                 .num_rows();
             if self.next_row == batch_rows {
                 self.current_batch = None;
+                self.current_prepared = None;
                 self.next_row = 0;
             }
             if appended == 0 || self.current_batch.is_some() {
@@ -165,23 +242,19 @@ impl ParquetRowSource {
         }
 
         let built = builder.finish()?;
-        let (_, payloads) = page::row_payloads(
-            &page_buffer[..built.used_bytes],
-            self.codec.fixed_part_bytes(),
-            self.codec.schema_fingerprint(),
-        )?;
-        let payload_bytes = payloads
-            .iter()
-            .map(|payload| payload.len() as u64)
-            .sum::<u64>();
         if self.validation {
-            for payload in payloads {
+            let validated = page::validate_page(
+                &page_buffer[..built.used_bytes],
+                self.codec.fixed_part_bytes(),
+                self.codec.schema_fingerprint(),
+            )?;
+            for payload in validated.rows {
                 self.checksum = page::fnv1a64_update(self.checksum, payload);
             }
         }
         self.stats.rows += built.row_count as u64;
         self.stats.pages += 1;
-        self.stats.payload_bytes += payload_bytes;
+        self.stats.payload_bytes += built.payload_bytes;
         self.stats.fill_nanos = self
             .stats
             .fill_nanos
@@ -214,20 +287,44 @@ pub struct ParquetRowSink {
     checksum: u64,
     stats: WriterStats,
     first_failure: Option<String>,
+    max_row_group_bytes: usize,
 }
 
 impl ParquetRowSink {
     pub fn create(path: impl AsRef<Path>, schema: &RowSchema, validation: bool) -> Result<Self> {
+        Self::create_with_options(path, schema, validation, WriterOptions::default())
+    }
+
+    pub fn create_with_options(
+        path: impl AsRef<Path>,
+        schema: &RowSchema,
+        validation: bool,
+        options: WriterOptions,
+    ) -> Result<Self> {
+        if options.batch_rows == 0 || options.max_row_group_rows == 0 {
+            return Err(CodecError::InvalidState(
+                "writer batch rows and maximum row-group rows must be positive".into(),
+            ));
+        }
         schema.validate_lineitem()?;
         let file = File::create(path)?;
-        let writer = ArrowWriter::try_new(file, Arc::new(schema.to_arrow()), None)?;
+        let mut properties = WriterProperties::builder()
+            .set_write_batch_size(options.batch_rows)
+            .set_max_row_group_row_count(Some(options.max_row_group_rows));
+        properties = match options.dictionary_policy {
+            DictionaryPolicy::Default => properties,
+            DictionaryPolicy::Off => properties.set_dictionary_enabled(false),
+        };
+        let writer =
+            ArrowWriter::try_new(file, Arc::new(schema.to_arrow()), Some(properties.build()))?;
         Ok(Self {
             writer: Some(writer),
-            codec: FlinkRowCodec::new(schema.clone())?,
+            codec: FlinkRowCodec::new_with_kernel_mode(schema.clone(), options.kernel_mode)?,
             validation,
             checksum: FNV1A64_OFFSET,
             stats: WriterStats::default(),
             first_failure: None,
+            max_row_group_bytes: options.max_row_group_bytes,
         })
     }
 
@@ -238,30 +335,43 @@ impl ParquetRowSink {
             )));
         }
         let operation = (|| -> Result<(usize, u64, u64)> {
-            let (info, payloads) = page::row_payloads(
+            let validated = page::validate_page(
                 page_buffer,
                 self.codec.fixed_part_bytes(),
                 self.codec.schema_fingerprint(),
             )?;
-            if info.row_count == 0 {
+            if validated.info.row_count == 0 {
                 return Err(CodecError::InvalidPage(
                     "empty pages are not writable".into(),
                 ));
             }
             let mut checksum = self.checksum;
-            let mut payload_bytes = 0u64;
-            for payload in payloads {
-                payload_bytes += payload.len() as u64;
-                if self.validation {
+            if self.validation {
+                for payload in &validated.rows {
                     checksum = page::fnv1a64_update(checksum, payload);
                 }
             }
-            let batch = self.codec.decode_page(page_buffer)?;
+            let rows = validated.info.row_count;
+            let payload_bytes = validated.payload_bytes;
+            let batch = self.codec.decode_validated_page(validated)?;
             self.writer
                 .as_mut()
                 .ok_or_else(|| CodecError::InvalidState("writer is already closed".into()))?
                 .write(&batch)?;
-            Ok((info.row_count, payload_bytes, checksum))
+            if self.max_row_group_bytes > 0
+                && self
+                    .writer
+                    .as_ref()
+                    .expect("writer checked above")
+                    .in_progress_size()
+                    >= self.max_row_group_bytes
+            {
+                self.writer
+                    .as_mut()
+                    .expect("writer checked above")
+                    .flush()?;
+            }
+            Ok((rows, payload_bytes, checksum))
         })();
 
         match operation {

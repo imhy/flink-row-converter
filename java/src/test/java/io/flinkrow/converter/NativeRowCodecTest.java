@@ -16,6 +16,21 @@ class NativeRowCodecTest {
     void nativeBoundaryRejectsBadAddressKindsHeadersAndDoubleClose() {
         Path input = temp.resolve("input.parquet");
         NativeTestData.createInput(input);
+        assertThrows(
+                RuntimeException.class,
+                () -> NativeRowCodec.openReaderConfigured(input.toString(), false, 0, "scalar"));
+        assertThrows(
+                RuntimeException.class,
+                () ->
+                        NativeRowCodec.openWriterConfigured(
+                                temp.resolve("bad-options.parquet").toString(),
+                                FixtureGenerator.requiredLineitemSchema(),
+                                false,
+                                1024,
+                                1_048_576,
+                                0,
+                                "invalid",
+                                "scalar"));
         long reader = NativeRowCodec.openReader(input.toString(), true);
         assertThrows(
                 RuntimeException.class,

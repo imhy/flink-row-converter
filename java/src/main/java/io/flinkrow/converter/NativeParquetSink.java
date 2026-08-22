@@ -26,17 +26,24 @@ public final class NativeParquetSink implements Sink<RowData>, Serializable {
     private final String parquetPath;
     private final String schemaDescriptor;
     private final boolean validation;
+    private final PipelineOptions options;
 
     public NativeParquetSink(String parquetPath, String schemaDescriptor, boolean validation) {
+        this(parquetPath, schemaDescriptor, validation, PipelineOptions.DEFAULT);
+    }
+
+    public NativeParquetSink(
+            String parquetPath, String schemaDescriptor, boolean validation, PipelineOptions options) {
         this.parquetPath = parquetPath;
         this.schemaDescriptor = SchemaDescriptor.parse(schemaDescriptor).canonical();
         this.validation = validation;
+        this.options = options;
     }
 
     @Override
     public SinkWriter<RowData> createWriter(WriterInitContext context) throws IOException {
         try {
-            return new Writer(parquetPath, schemaDescriptor, validation, context);
+            return new Writer(parquetPath, schemaDescriptor, validation, options, context);
         } catch (RuntimeException e) {
             throw new IOException("failed to create native Parquet writer", e);
         }
@@ -59,19 +66,34 @@ public final class NativeParquetSink implements Sink<RowData>, Serializable {
         private long rows;
         private long pages;
         private long payloadBytes;
+        private long pagePayloadBytes;
         private long copyNanos;
         private long jniNanos;
         private long javaChecksum = PageFormat.FNV_OFFSET;
         private boolean closed;
 
-        Writer(String parquetPath, String descriptor, boolean validation, WriterInitContext context) {
+        Writer(
+                String parquetPath,
+                String descriptor,
+                boolean validation,
+                PipelineOptions options,
+                WriterInitContext context) {
             this.parquetPath = parquetPath;
             this.validation = validation;
             this.fingerprint = SchemaDescriptor.parse(descriptor).fingerprint();
-            this.writer = NativeRowCodec.openWriter(parquetPath, descriptor, validation);
+            this.writer =
+                    NativeRowCodec.openWriterConfigured(
+                            parquetPath,
+                            descriptor,
+                            validation,
+                            options.writerBatchRows(),
+                            options.maxRowGroupRows(),
+                            options.maxRowGroupBytes(),
+                            options.dictionaryPolicy(),
+                            options.kernelMode());
             LifecycleTracker.WRITER_OPENS.incrementAndGet();
             try {
-                this.page = new RowPage();
+                this.page = new RowPage(options.pageBytes());
             } catch (RuntimeException failure) {
                 try {
                     NativeRowCodec.closeWriter(writer);
@@ -125,6 +147,7 @@ public final class NativeParquetSink implements Sink<RowData>, Serializable {
             copyNanos += System.nanoTime() - started;
             cursor = paddedEnd;
             rowCount++;
+            pagePayloadBytes += size;
         }
 
         private static void copySection(BinarySection source, MemorySegment target, int targetOffset)
@@ -174,28 +197,15 @@ public final class NativeParquetSink implements Sink<RowData>, Serializable {
             javaChecksum = candidateChecksum;
             rows += rowCount;
             pages++;
-            payloadBytes += payloadBytes(page.segment(), cursor, rowCount);
+            payloadBytes += pagePayloadBytes;
             rowsMetric.inc(rowCount);
             pagesMetric.inc();
-            bytesMetric.inc(payloadBytes(page.segment(), cursor, rowCount));
+            bytesMetric.inc(pagePayloadBytes);
             copyNanosMetric.inc(copyNanos - copyNanosMetric.getCount());
             jniNanosMetric.inc(jniNanos - jniNanosMetric.getCount());
             cursor = PageFormat.PAGE_HEADER_BYTES;
             rowCount = 0;
-        }
-
-        private static long payloadBytes(MemorySegment page, int used, int rows) throws IOException {
-            int offset = PageFormat.PAGE_HEADER_BYTES;
-            long bytes = 0;
-            for (int i = 0; i < rows; i++) {
-                int length = page.getIntLittleEndian(offset);
-                bytes += length;
-                offset += PageFormat.ROW_HEADER_BYTES + PageFormat.align8(length);
-            }
-            if (offset != used) {
-                throw new IOException("sink page row count and used bytes disagree");
-            }
-            return bytes;
+            pagePayloadBytes = 0;
         }
 
         @Override

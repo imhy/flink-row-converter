@@ -5,8 +5,8 @@ import org.apache.flink.core.memory.MemorySegmentFactory;
 
 /** One deterministically freed, unpooled, unsafe off-heap page. */
 final class RowPage implements AutoCloseable {
-    static final int DEFAULT_CAPACITY = 8 * 1024 * 1024;
-    static final int MAX_CAPACITY = DEFAULT_CAPACITY;
+    static final int DEFAULT_CAPACITY = 1 * 1024 * 1024;
+    static final int MAX_CAPACITY = 16 * 1024 * 1024;
 
     private MemorySegment segment;
     private final int capacity;

@@ -43,6 +43,16 @@ public final class E2eJob {
 
     public static StreamExecutionEnvironment topology(
             String input, String output, String descriptor, boolean validation, boolean objectReuse) {
+        return topology(input, output, descriptor, validation, objectReuse, PipelineOptions.DEFAULT);
+    }
+
+    public static StreamExecutionEnvironment topology(
+            String input,
+            String output,
+            String descriptor,
+            boolean validation,
+            boolean objectReuse,
+            PipelineOptions options) {
         SchemaDescriptor schema = SchemaDescriptor.parse(descriptor);
         StreamExecutionEnvironment env = StreamExecutionEnvironment.createLocalEnvironment(2);
         env.setParallelism(2);
@@ -53,13 +63,13 @@ public final class E2eJob {
         }
         @SuppressWarnings("deprecation")
         DataStream<RowData> source =
-                env.addSource(new NativeParquetSource(input, descriptor, validation))
+                env.addSource(new NativeParquetSource(input, descriptor, validation, options))
                         .name("native-lineitem-source")
                         .uid("native-lineitem-source")
                         .setParallelism(1)
                         .returns(InternalTypeInfo.of(schema.rowType()));
         source.rebalance()
-                .sinkTo(new NativeParquetSink(output, descriptor, validation))
+                .sinkTo(new NativeParquetSink(output, descriptor, validation, options))
                 .name("native-lineitem-sink")
                 .uid("native-lineitem-sink")
                 .setParallelism(1);
@@ -74,9 +84,20 @@ public final class E2eJob {
     public static Result run(
             String input, String output, long expectedRows, boolean validation, boolean objectReuse)
             throws Exception {
+        return run(input, output, expectedRows, validation, objectReuse, PipelineOptions.DEFAULT);
+    }
+
+    public static Result run(
+            String input,
+            String output,
+            long expectedRows,
+            boolean validation,
+            boolean objectReuse,
+            PipelineOptions options)
+            throws Exception {
         String descriptor = bootstrapSchema(input, validation);
         JobExecutionResult execution =
-                topology(input, output, descriptor, validation, objectReuse)
+                topology(input, output, descriptor, validation, objectReuse, options)
                         .execute("flink-row-converter-lineitem");
         long sourceRows = accumulator(execution, NativeParquetSource.ROWS);
         long sourcePages = accumulator(execution, NativeParquetSource.PAGES);

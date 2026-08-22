@@ -19,6 +19,14 @@ use crate::plan::{FlinkRowCodec, PlanKind};
 pub struct PageBuildResult {
     pub row_count: usize,
     pub used_bytes: usize,
+    pub payload_bytes: u64,
+}
+
+/// Batch-level validation and exact row/record sizing, computed once and
+/// reused when one Arrow batch spans multiple row pages.
+pub(crate) struct PreparedBatch {
+    row_sizes: Vec<usize>,
+    record_prefix: Vec<usize>,
 }
 
 /// Append complete records from one or more Arrow batches, then atomically
@@ -28,6 +36,7 @@ pub struct PageBuilder<'codec, 'page> {
     page: &'page mut [u8],
     cursor: usize,
     row_count: usize,
+    payload_bytes: u64,
 }
 
 impl<'codec, 'page> PageBuilder<'codec, 'page> {
@@ -49,6 +58,7 @@ impl<'codec, 'page> PageBuilder<'codec, 'page> {
             page,
             cursor: PAGE_HEADER_BYTES,
             row_count: 0,
+            payload_bytes: 0,
         })
     }
 
@@ -64,6 +74,16 @@ impl<'codec, 'page> PageBuilder<'codec, 'page> {
     /// full; `RowTooLarge` is returned only when the empty page cannot hold
     /// the first candidate row.
     pub fn append_batch(&mut self, batch: &RecordBatch, start: usize) -> Result<usize> {
+        let prepared = self.codec.prepare_batch(batch)?;
+        self.append_prepared_batch(batch, start, &prepared)
+    }
+
+    pub(crate) fn append_prepared_batch(
+        &mut self,
+        batch: &RecordBatch,
+        start: usize,
+        prepared: &PreparedBatch,
+    ) -> Result<usize> {
         if start > batch.num_rows() {
             return Err(CodecError::InvalidRow {
                 row: start,
@@ -77,43 +97,47 @@ impl<'codec, 'page> PageBuilder<'codec, 'page> {
                 self.codec.schema.arity()
             )));
         }
+        if prepared.row_sizes.len() != batch.num_rows()
+            || prepared.record_prefix.len() != batch.num_rows() + 1
+        {
+            return Err(CodecError::InvalidState(
+                "prepared row sizes do not match the Arrow batch".into(),
+            ));
+        }
         let cols: Vec<Col> = self
             .codec
             .plans
             .iter()
             .enumerate()
-            .map(|(i, plan)| Col::resolve(batch, i, &plan.kind))
+            .map(|(i, plan)| Col::resolve(batch, i, plan, false))
             .collect::<Result<_>>()?;
 
         let initial_count = self.row_count;
-        for row in start..batch.num_rows() {
-            let row_size = self.codec.row_size(&cols, row)?;
-            let record_size = ROW_HEADER_BYTES
-                .checked_add(align8(row_size))
-                .ok_or_else(|| CodecError::InvalidRow {
-                    row,
-                    reason: "row size overflow".into(),
-                })?;
-            let end =
-                self.cursor
-                    .checked_add(record_size)
-                    .ok_or_else(|| CodecError::InvalidRow {
-                        row,
-                        reason: "page offset overflow".into(),
-                    })?;
-            if end > self.page.len() {
-                if self.row_count == 0 {
-                    return Err(CodecError::RowTooLarge {
-                        size: PAGE_HEADER_BYTES + record_size,
-                        capacity: self.page.len(),
-                    });
-                }
-                break;
-            }
+        let available = self.page.len() - self.cursor;
+        let prefix_base = prepared.record_prefix[start];
+        let appended = prepared.record_prefix[start + 1..]
+            .partition_point(|end| end - prefix_base <= available);
+        if appended == 0 && start < batch.num_rows() && self.row_count == 0 {
+            return Err(CodecError::RowTooLarge {
+                size: PAGE_HEADER_BYTES
+                    + (prepared.record_prefix[start + 1] - prepared.record_prefix[start]),
+                capacity: self.page.len(),
+            });
+        }
+        for row in start..start + appended {
+            let row_size = prepared.row_sizes[row];
+            let record_size = prepared.record_prefix[row + 1] - prepared.record_prefix[row];
+            let end = self.cursor + record_size;
             self.codec
                 .encode_row(&cols, row, row_size, &mut self.page[self.cursor..end])?;
             self.cursor = end;
             self.row_count += 1;
+            self.payload_bytes =
+                self.payload_bytes
+                    .checked_add(row_size as u64)
+                    .ok_or_else(|| {
+                        CodecError::InvalidPage("page payload byte count overflow".into())
+                    })?;
         }
         Ok(self.row_count - initial_count)
     }
@@ -134,6 +158,7 @@ impl<'codec, 'page> PageBuilder<'codec, 'page> {
         Ok(PageBuildResult {
             row_count: self.row_count,
             used_bytes: self.cursor,
+            payload_bytes: self.payload_bytes,
         })
     }
 }
@@ -154,23 +179,28 @@ enum Col<'a> {
 }
 
 impl<'a> Col<'a> {
-    fn is_null(&self, row: usize) -> bool {
+    fn null_count(&self) -> usize {
         match self {
-            Col::Bool(a) => a.is_null(row),
-            Col::I8(a) => a.is_null(row),
-            Col::I16(a) => a.is_null(row),
-            Col::I32(a) => a.is_null(row),
-            Col::I64(a) => a.is_null(row),
-            Col::F32(a) => a.is_null(row),
-            Col::F64(a) => a.is_null(row),
-            Col::Date(a) => a.is_null(row),
-            Col::Str(a) => a.is_null(row),
-            Col::Bin(a) => a.is_null(row),
-            Col::Dec(a) => a.is_null(row),
+            Col::Bool(a) => a.null_count(),
+            Col::I8(a) => a.null_count(),
+            Col::I16(a) => a.null_count(),
+            Col::I32(a) => a.null_count(),
+            Col::I64(a) => a.null_count(),
+            Col::F32(a) => a.null_count(),
+            Col::F64(a) => a.null_count(),
+            Col::Date(a) => a.null_count(),
+            Col::Str(a) => a.null_count(),
+            Col::Bin(a) => a.null_count(),
+            Col::Dec(a) => a.null_count(),
         }
     }
 
-    fn resolve(batch: &'a RecordBatch, idx: usize, kind: &PlanKind) -> Result<Col<'a>> {
+    fn resolve(
+        batch: &'a RecordBatch,
+        idx: usize,
+        plan: &crate::plan::FieldPlan,
+        validate_values: bool,
+    ) -> Result<Col<'a>> {
         let array = batch.column(idx);
         let mismatch = || {
             CodecError::UnsupportedSchema(format!(
@@ -179,7 +209,7 @@ impl<'a> Col<'a> {
                 array.data_type()
             ))
         };
-        Ok(match kind {
+        let col = match &plan.kind {
             PlanKind::Boolean => Col::Bool(array.as_any().downcast_ref().ok_or_else(mismatch)?),
             PlanKind::I8 => Col::I8(array.as_any().downcast_ref().ok_or_else(mismatch)?),
             PlanKind::I16 => Col::I16(array.as_any().downcast_ref().ok_or_else(mismatch)?),
@@ -193,11 +223,70 @@ impl<'a> Col<'a> {
             PlanKind::Decimal { .. } => {
                 Col::Dec(array.as_any().downcast_ref().ok_or_else(mismatch)?)
             }
-        })
+        };
+        if validate_values && !plan.nullable && col.null_count() != 0 {
+            return Err(CodecError::InvalidRow {
+                row: 0,
+                reason: format!("required column {idx} contains null values"),
+            });
+        }
+        if validate_values {
+            if let Col::Dec(array) = &col {
+                for (row, value) in array.iter().enumerate() {
+                    if let Some(value) = value {
+                        i64::try_from(value).map_err(|_| CodecError::InvalidRow {
+                            row,
+                            reason: "decimal unscaled value does not fit i64 (compact)".into(),
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(col)
     }
 }
 
 impl FlinkRowCodec {
+    pub(crate) fn prepare_batch(&self, batch: &RecordBatch) -> Result<PreparedBatch> {
+        if batch.num_columns() != self.schema.arity() {
+            return Err(CodecError::UnsupportedSchema(format!(
+                "batch has {} columns, codec arity is {}",
+                batch.num_columns(),
+                self.schema.arity()
+            )));
+        }
+        let cols: Vec<Col> = self
+            .plans
+            .iter()
+            .enumerate()
+            .map(|(i, plan)| Col::resolve(batch, i, plan, true))
+            .collect::<Result<_>>()?;
+        let mut row_sizes = Vec::with_capacity(batch.num_rows());
+        let mut record_prefix = Vec::with_capacity(batch.num_rows() + 1);
+        record_prefix.push(0usize);
+        for row in 0..batch.num_rows() {
+            let row_size = self.row_size(&cols, row)?;
+            let record_size = ROW_HEADER_BYTES
+                .checked_add(align8(row_size))
+                .ok_or_else(|| CodecError::InvalidRow {
+                    row,
+                    reason: "row size overflow".into(),
+                })?;
+            let prefix = record_prefix[row].checked_add(record_size).ok_or_else(|| {
+                CodecError::InvalidRow {
+                    row,
+                    reason: "batch record size overflow".into(),
+                }
+            })?;
+            row_sizes.push(row_size);
+            record_prefix.push(prefix);
+        }
+        Ok(PreparedBatch {
+            row_sizes,
+            record_prefix,
+        })
+    }
+
     /// Encode rows of `batch` (starting at row 0) into `page` until the page
     /// is full; returns the number of rows written. The page capacity is the
     /// slice length. Returns `RowTooLarge` when not even the first row fits.
@@ -211,29 +300,23 @@ impl FlinkRowCodec {
     }
 
     /// Exact encoded row size: fixed part plus 8-aligned variable payloads
-    /// for external (>= 8 byte) strings/binaries. Validates decimal range.
+    /// for external (>= 8 byte) strings/binaries. Decimal range and required
+    /// nullability are validated once when the batch is prepared.
     fn row_size(&self, cols: &[Col], row: usize) -> Result<usize> {
         let mut size = self.fixed_bytes;
-        for col in cols {
+        for (plan, col) in self.plans.iter().zip(cols) {
             match col {
-                Col::Str(a) if !a.is_null(row) => {
+                Col::Str(a) if !plan.nullable || !a.is_null(row) => {
                     let len = a.value(row).len();
                     if len >= 8 {
                         size = checked_grow(size, len, row)?;
                     }
                 }
-                Col::Bin(a) if !a.is_null(row) => {
+                Col::Bin(a) if !plan.nullable || !a.is_null(row) => {
                     let len = a.value(row).len();
                     if len >= 8 {
                         size = checked_grow(size, len, row)?;
                     }
-                }
-                Col::Dec(a) if !a.is_null(row) => {
-                    // Compact decimal: unscaled value must fit an i64.
-                    i64::try_from(a.value(row)).map_err(|_| CodecError::InvalidRow {
-                        row,
-                        reason: "decimal unscaled value does not fit i64 (compact)".into(),
-                    })?;
                 }
                 _ => {}
             }
@@ -242,53 +325,91 @@ impl FlinkRowCodec {
     }
 
     /// Write one complete row record (header + payload + padding) into `dst`.
-    /// The whole record region is zeroed first, matching a fresh Java
-    /// `BinaryRowWriter`; RowKind INSERT is 0, so byte 0 is left zero.
+    /// Only bytes not overwritten by values are zeroed: metadata, null/fixed
+    /// regions, variable padding, and record padding.
     fn encode_row(&self, cols: &[Col], row: usize, row_size: usize, dst: &mut [u8]) -> Result<()> {
-        dst.fill(0);
+        dst[..ROW_HEADER_BYTES].fill(0);
         dst[0..4].copy_from_slice(&(row_size as u32).to_le_bytes());
-        // dst[4..8]: row flags = 0 (already zeroed).
 
         let payload = &mut dst[ROW_HEADER_BYTES..ROW_HEADER_BYTES + row_size];
+        payload[..self.fixed_bytes].fill(0);
         let mut var_cursor = self.fixed_bytes;
 
         for (i, (plan, col)) in self.plans.iter().zip(cols).enumerate() {
-            if col.is_null(row) {
-                // Null bit for field i is bit (i + 8); the slot stays zero.
-                let bit = i + 8;
-                payload[bit / 8] |= 1 << (bit % 8);
-                continue;
-            }
             let slot = plan.slot;
+            macro_rules! nullable {
+                ($array:expr) => {
+                    if plan.nullable && $array.is_null(row) {
+                        let bit = i + 8;
+                        payload[bit / 8] |= 1 << (bit % 8);
+                        true
+                    } else {
+                        false
+                    }
+                };
+            }
             match col {
-                Col::Bool(a) => payload[slot] = a.value(row) as u8,
-                Col::I8(a) => payload[slot] = a.value(row) as u8,
-                Col::I16(a) => payload[slot..slot + 2].copy_from_slice(&a.value(row).to_le_bytes()),
-                Col::I32(a) => payload[slot..slot + 4].copy_from_slice(&a.value(row).to_le_bytes()),
-                Col::I64(a) => payload[slot..slot + 8].copy_from_slice(&a.value(row).to_le_bytes()),
+                Col::Bool(a) => {
+                    if !nullable!(a) {
+                        payload[slot] = a.value(row) as u8;
+                    }
+                }
+                Col::I8(a) => {
+                    if !nullable!(a) {
+                        payload[slot] = a.value(row) as u8;
+                    }
+                }
+                Col::I16(a) => {
+                    if !nullable!(a) {
+                        payload[slot..slot + 2].copy_from_slice(&a.value(row).to_le_bytes());
+                    }
+                }
+                Col::I32(a) => {
+                    if !nullable!(a) {
+                        payload[slot..slot + 4].copy_from_slice(&a.value(row).to_le_bytes());
+                    }
+                }
+                Col::I64(a) => {
+                    if !nullable!(a) {
+                        payload[slot..slot + 8].copy_from_slice(&a.value(row).to_le_bytes());
+                    }
+                }
                 Col::F32(a) => {
-                    payload[slot..slot + 4].copy_from_slice(&a.value(row).to_bits().to_le_bytes())
+                    if !nullable!(a) {
+                        payload[slot..slot + 4]
+                            .copy_from_slice(&a.value(row).to_bits().to_le_bytes());
+                    }
                 }
                 Col::F64(a) => {
-                    payload[slot..slot + 8].copy_from_slice(&a.value(row).to_bits().to_le_bytes())
+                    if !nullable!(a) {
+                        payload[slot..slot + 8]
+                            .copy_from_slice(&a.value(row).to_bits().to_le_bytes());
+                    }
                 }
                 Col::Date(a) => {
-                    payload[slot..slot + 4].copy_from_slice(&a.value(row).to_le_bytes())
+                    if !nullable!(a) {
+                        payload[slot..slot + 4].copy_from_slice(&a.value(row).to_le_bytes());
+                    }
                 }
                 Col::Dec(a) => {
-                    let unscaled =
-                        i64::try_from(a.value(row)).map_err(|_| CodecError::InvalidRow {
-                            row,
-                            reason: "decimal unscaled value does not fit i64 (compact)".into(),
-                        })?;
-                    payload[slot..slot + 8].copy_from_slice(&unscaled.to_le_bytes());
+                    if !nullable!(a) {
+                        let unscaled = a.value(row) as i64;
+                        payload[slot..slot + 8].copy_from_slice(&unscaled.to_le_bytes());
+                    }
                 }
                 Col::Str(a) => {
-                    self.encode_bytes(payload, slot, &mut var_cursor, a.value(row).as_bytes())
+                    if !nullable!(a) {
+                        self.encode_bytes(payload, slot, &mut var_cursor, a.value(row).as_bytes())
+                    }
                 }
-                Col::Bin(a) => self.encode_bytes(payload, slot, &mut var_cursor, a.value(row)),
+                Col::Bin(a) => {
+                    if !nullable!(a) {
+                        self.encode_bytes(payload, slot, &mut var_cursor, a.value(row))
+                    }
+                }
             }
         }
+        dst[ROW_HEADER_BYTES + row_size..].fill(0);
         Ok(())
     }
 
@@ -307,6 +428,7 @@ impl FlinkRowCodec {
             let offset_and_len = ((*var_cursor as u64) << 32) | (len as u64);
             payload[slot..slot + 8].copy_from_slice(&offset_and_len.to_le_bytes());
             payload[*var_cursor..*var_cursor + len].copy_from_slice(bytes);
+            payload[*var_cursor + len..*var_cursor + align8(len)].fill(0);
             *var_cursor += align8(len);
         }
     }

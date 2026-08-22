@@ -50,4 +50,22 @@ class E2eJobTest {
             assertEquals(result.javaSinkChecksum(), result.rustSinkChecksum());
         }
     }
+
+    @Test
+    void boundedReadAheadPreservesExactResultsAndFreesBothPages() throws Exception {
+        Path input = temp.resolve("read-ahead-input.parquet");
+        Path output = temp.resolve("read-ahead-output.parquet");
+        NativeTestData.createInput(input);
+        long allocationsBefore = LifecycleTracker.PAGE_ALLOCATIONS.get();
+        long freesBefore = LifecycleTracker.PAGE_FREES.get();
+        PipelineOptions options =
+                new PipelineOptions(1024, 1024, 1 << 20, 1_048_576, 0, "default", "scalar", true);
+        E2eJob.Result result =
+                E2eJob.run(input.toString(), output.toString(), 3, true, true, options);
+        assertEquals(3, result.rows());
+        assertEquals(result.javaSourceChecksum(), result.rustSourceChecksum());
+        assertEquals(result.javaSinkChecksum(), result.rustSinkChecksum());
+        assertEquals(3, LifecycleTracker.PAGE_ALLOCATIONS.get() - allocationsBefore);
+        assertEquals(3, LifecycleTracker.PAGE_FREES.get() - freesBefore);
+    }
 }

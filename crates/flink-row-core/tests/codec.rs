@@ -11,7 +11,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Schema};
 
 use flink_row_core::schema::Field;
-use flink_row_core::{CodecError, FieldType, FlinkRowCodec, RowSchema};
+use flink_row_core::{CodecError, FieldType, FlinkRowCodec, KernelMode, RowSchema};
 
 fn field(name: &str, ty: FieldType, nullable: bool) -> Field {
     Field {
@@ -86,11 +86,369 @@ fn all_types_batch() -> (RowSchema, RecordBatch) {
     (schema, batch)
 }
 
+fn matrix_types() -> Vec<FieldType> {
+    vec![
+        FieldType::Boolean,
+        FieldType::TinyInt,
+        FieldType::SmallInt,
+        FieldType::Int,
+        FieldType::BigInt,
+        FieldType::Float,
+        FieldType::Double,
+        FieldType::Date,
+        FieldType::String,
+        FieldType::Binary,
+        FieldType::Decimal {
+            precision: 18,
+            scale: 3,
+        },
+    ]
+}
+
+/// Deterministic property-style input covering both required and nullable
+/// instances of every supported physical type. `null_period == 0` is null-free,
+/// `1` is all-null, and larger values exercise dense/sparse validity buffers.
+fn generated_matrix_batch(rows: usize, null_period: usize) -> (RowSchema, RecordBatch) {
+    let mut fields = Vec::new();
+    let mut columns = Vec::new();
+    let lengths = [0usize, 1, 6, 7, 8, 9, 31, 96];
+    for (type_index, ty) in matrix_types().into_iter().enumerate() {
+        for nullable in [false, true] {
+            let column_index = fields.len();
+            fields.push(field(
+                &format!("t{type_index}_{}", if nullable { "n" } else { "r" }),
+                ty.clone(),
+                nullable,
+            ));
+            let present = |row: usize| {
+                !nullable || null_period == 0 || !((row + column_index).is_multiple_of(null_period))
+            };
+            let column: ArrayRef =
+                match ty {
+                    FieldType::Boolean => Arc::new(BooleanArray::from_iter(
+                        (0..rows).map(|row| present(row).then_some(row % 3 == 0)),
+                    )),
+                    FieldType::TinyInt => Arc::new(Int8Array::from_iter(
+                        (0..rows).map(|row| present(row).then_some((row as i8).wrapping_mul(17))),
+                    )),
+                    FieldType::SmallInt => {
+                        Arc::new(Int16Array::from_iter((0..rows).map(|row| {
+                            present(row).then_some((row as i16).wrapping_mul(257))
+                        })))
+                    }
+                    FieldType::Int => {
+                        Arc::new(Int32Array::from_iter((0..rows).map(|row| {
+                            present(row).then_some((row as i32).wrapping_mul(65_537))
+                        })))
+                    }
+                    FieldType::BigInt => Arc::new(Int64Array::from_iter((0..rows).map(|row| {
+                        present(row).then_some((row as i64).wrapping_mul(4_294_967_311))
+                    }))),
+                    FieldType::Float => Arc::new(Float32Array::from_iter(
+                        (0..rows).map(|row| present(row).then_some(row as f32 * -0.25 + 0.5)),
+                    )),
+                    FieldType::Double => Arc::new(Float64Array::from_iter(
+                        (0..rows).map(|row| present(row).then_some(row as f64 / 3.0 - 17.0)),
+                    )),
+                    FieldType::Date => Arc::new(Date32Array::from_iter(
+                        (0..rows).map(|row| present(row).then_some(-10_000 + row as i32)),
+                    )),
+                    FieldType::String => Arc::new(StringArray::from_iter((0..rows).map(|row| {
+                        present(row).then(|| {
+                            let len = lengths[(row + column_index) % lengths.len()];
+                            char::from(b'a' + (row % 26) as u8).to_string().repeat(len)
+                        })
+                    }))),
+                    FieldType::Binary => {
+                        let values: Vec<Option<Vec<u8>>> = (0..rows)
+                            .map(|row| {
+                                present(row).then(|| {
+                                    let len = lengths[(row + column_index) % lengths.len()];
+                                    (0..len)
+                                        .map(|offset| (row.wrapping_mul(31) + offset) as u8)
+                                        .collect()
+                                })
+                            })
+                            .collect();
+                        Arc::new(BinaryArray::from_iter(values.iter().map(Option::as_deref)))
+                    }
+                    FieldType::Decimal { precision, scale } => Arc::new(
+                        Decimal128Array::from_iter((0..rows).map(|row| {
+                            present(row).then_some((row as i128 - 128) * 1_000 + type_index as i128)
+                        }))
+                        .with_precision_and_scale(precision, scale)
+                        .unwrap(),
+                    ),
+                };
+            columns.push(column);
+        }
+    }
+    let schema = RowSchema { fields };
+    let batch = RecordBatch::try_new(Arc::new(schema.to_arrow()), columns).unwrap();
+    (schema, batch)
+}
+
+#[test]
+fn generated_schema_data_matrix_preserves_nulls_bytes_and_kernel_parity() {
+    for rows in [0usize, 1, 7, 8, 9, 127, 128, 129, 257] {
+        for null_period in [0usize, 1, 2, 7] {
+            let (schema, batch) = generated_matrix_batch(rows, null_period);
+            let scalar =
+                FlinkRowCodec::new_with_kernel_mode(schema.clone(), KernelMode::Scalar).unwrap();
+            let mut zeroed = vec![0u8; 1 << 20];
+            let mut reused = vec![0xa5u8; 1 << 20];
+            assert_eq!(scalar.encode_batch(&batch, &mut zeroed).unwrap(), rows);
+            assert_eq!(scalar.encode_batch(&batch, &mut reused).unwrap(), rows);
+            let used = flink_row_core::page::inspect_page(&zeroed)
+                .unwrap()
+                .used_bytes;
+            assert_eq!(
+                &zeroed[..used],
+                &reused[..used],
+                "stale bytes for rows={rows}, null_period={null_period}"
+            );
+            let decoded = scalar.decode_page(&zeroed[..used]).unwrap();
+            assert_eq!(decoded, batch, "rows={rows}, null_period={null_period}");
+            for (actual, expected) in decoded.columns().iter().zip(batch.columns()) {
+                assert_eq!(actual.null_count(), expected.null_count());
+            }
+
+            if let Ok(avx2) = FlinkRowCodec::new_with_kernel_mode(schema.clone(), KernelMode::Avx2)
+            {
+                let avx_decoded = avx2.decode_page(&zeroed[..used]).unwrap();
+                assert_eq!(
+                    avx_decoded, batch,
+                    "AVX2 rows={rows}, null_period={null_period}"
+                );
+                let mut avx_page = vec![0x5au8; 1 << 20];
+                assert_eq!(avx2.encode_batch(&batch, &mut avx_page).unwrap(), rows);
+                assert_eq!(&avx_page[..used], &zeroed[..used]);
+            }
+        }
+    }
+}
+
+#[test]
+fn generated_matrix_roundtrips_across_page_boundaries() {
+    let (schema, batch) = generated_matrix_batch(257, 2);
+    let codec = FlinkRowCodec::new_with_kernel_mode(schema, KernelMode::Scalar).unwrap();
+    let mut start = 0;
+    let mut pages = 0;
+    while start < batch.num_rows() {
+        let remaining = batch.slice(start, batch.num_rows() - start);
+        let mut page = vec![0xa5u8; 4 * 1024];
+        let encoded = codec.encode_batch(&remaining, &mut page).unwrap();
+        assert!(encoded > 0);
+        let decoded = codec.decode_page(&page).unwrap();
+        assert_eq!(decoded, batch.slice(start, encoded));
+        start += encoded;
+        pages += 1;
+    }
+    assert!(pages > 1, "test must exercise batch-to-page cutoff reuse");
+}
+
+#[test]
+fn encoder_rejects_required_null_for_every_supported_type() {
+    for (index, ty) in matrix_types().into_iter().enumerate() {
+        let column: ArrayRef = match ty.clone() {
+            FieldType::Boolean => Arc::new(BooleanArray::from(vec![None])),
+            FieldType::TinyInt => Arc::new(Int8Array::from(vec![None])),
+            FieldType::SmallInt => Arc::new(Int16Array::from(vec![None])),
+            FieldType::Int => Arc::new(Int32Array::from(vec![None])),
+            FieldType::BigInt => Arc::new(Int64Array::from(vec![None])),
+            FieldType::Float => Arc::new(Float32Array::from(vec![None])),
+            FieldType::Double => Arc::new(Float64Array::from(vec![None])),
+            FieldType::Date => Arc::new(Date32Array::from(vec![None])),
+            FieldType::String => Arc::new(StringArray::from(vec![None::<&str>])),
+            FieldType::Binary => Arc::new(BinaryArray::from(vec![None::<&[u8]>])),
+            FieldType::Decimal { precision, scale } => Arc::new(
+                Decimal128Array::from(vec![None])
+                    .with_precision_and_scale(precision, scale)
+                    .unwrap(),
+            ),
+        };
+        let schema = RowSchema {
+            fields: vec![field(&format!("required_{index}"), ty, false)],
+        };
+        // SAFETY: the schema has exactly one field, the array type is built
+        // from that same FieldType, and both lengths are one. We bypass only
+        // Arrow's non-nullability validation to exercise the codec's defensive
+        // required-column check at its public boundary.
+        let batch =
+            unsafe { RecordBatch::new_unchecked(Arc::new(schema.to_arrow()), vec![column], 1) };
+        let codec = FlinkRowCodec::new(schema).unwrap();
+        let mut page = vec![0u8; 4096];
+        assert!(matches!(
+            codec.encode_batch(&batch, &mut page),
+            Err(CodecError::InvalidRow { .. })
+        ));
+    }
+}
+
+#[test]
+fn required_null_masks_reject_bits_across_every_bitmap_word() {
+    let arity = 121usize;
+    let schema = RowSchema {
+        fields: (0..arity)
+            .map(|index| field(&format!("f{index}"), FieldType::Int, index % 2 == 1))
+            .collect(),
+    };
+    let columns: Vec<ArrayRef> = (0..arity)
+        .map(|index| {
+            Arc::new(Int32Array::from_iter((0..3).map(|row| {
+                if index % 2 == 1 && (row + index) % 3 == 0 {
+                    None
+                } else {
+                    Some((index * 10 + row) as i32)
+                }
+            }))) as ArrayRef
+        })
+        .collect();
+    let batch = RecordBatch::try_new(Arc::new(schema.to_arrow()), columns).unwrap();
+    let codec = FlinkRowCodec::new(schema).unwrap();
+    let mut clean = vec![0u8; 64 * 1024];
+    assert_eq!(codec.encode_batch(&batch, &mut clean).unwrap(), 3);
+    assert_eq!(codec.decode_page(&clean).unwrap(), batch);
+
+    let first_payload = 40 + 8;
+    for required_field in [0usize, 54, 56, 118, 120] {
+        assert_eq!(required_field % 2, 0);
+        let bit = required_field + 8;
+        let mut corrupt = clean.clone();
+        corrupt[first_payload + bit / 8] |= 1 << (bit % 8);
+        assert!(
+            matches!(
+                codec.decode_page(&corrupt),
+                Err(CodecError::InvalidRow { .. })
+            ),
+            "required field {required_field} null bit was accepted"
+        );
+    }
+}
+
 #[test]
 fn roundtrip_all_types_null_and_non_null() {
     let (schema, batch) = all_types_batch();
     let decoded = roundtrip(schema, &batch);
     assert_eq!(batch, decoded);
+}
+
+#[test]
+fn roundtrip_mixed_required_nullable_null_density_and_tail() {
+    let rows = 129;
+    let mut fields: Vec<Field> = (0..12)
+        .map(|column| field(&format!("c{column}"), FieldType::Int, column % 3 != 0))
+        .collect();
+    fields.push(field("variable", FieldType::String, true));
+    let schema = RowSchema { fields };
+    let mut columns: Vec<ArrayRef> = (0..12)
+        .map(|column| {
+            let values: Vec<Option<i32>> = (0..rows)
+                .map(|row| {
+                    if column % 3 != 0 && (row + column) % 4 != 0 {
+                        None
+                    } else {
+                        Some((row * 100 + column) as i32)
+                    }
+                })
+                .collect();
+            Arc::new(Int32Array::from(values)) as ArrayRef
+        })
+        .collect();
+    let strings: Vec<Option<String>> = (0..rows)
+        .map(|row| (row % 5 != 0).then(|| "x".repeat(row % 20)))
+        .collect();
+    columns.push(Arc::new(StringArray::from(strings)));
+    let batch = RecordBatch::try_new(Arc::new(schema.to_arrow()), columns).unwrap();
+    assert_eq!(roundtrip(schema, &batch), batch);
+}
+
+#[test]
+fn encoder_overwrites_reused_page_bytes_exactly() {
+    let (schema, batch) = all_types_batch();
+    let codec = FlinkRowCodec::new(schema).unwrap();
+    let mut fresh = vec![0u8; 1 << 20];
+    let mut reused = vec![0xa5u8; 1 << 20];
+    assert_eq!(
+        codec.encode_batch(&batch, &mut fresh).unwrap(),
+        codec.encode_batch(&batch, &mut reused).unwrap()
+    );
+    let used = flink_row_core::page::inspect_page(&fresh)
+        .unwrap()
+        .used_bytes;
+    assert_eq!(&fresh[..used], &reused[..used]);
+    assert_eq!(codec.decode_page(&reused).unwrap(), batch);
+}
+
+#[test]
+fn forced_scalar_and_avx2_are_identical_for_nulls_and_tails() {
+    let schema = RowSchema {
+        fields: vec![
+            field("i32", FieldType::Int, true),
+            field("i64", FieldType::BigInt, false),
+            field("f32", FieldType::Float, true),
+            field("f64", FieldType::Double, false),
+            field("date", FieldType::Date, true),
+            field(
+                "decimal",
+                FieldType::Decimal {
+                    precision: 18,
+                    scale: 2,
+                },
+                true,
+            ),
+            field("string", FieldType::String, true),
+        ],
+    };
+    let scalar = FlinkRowCodec::new_with_kernel_mode(schema.clone(), KernelMode::Scalar).unwrap();
+    let Ok(avx2) = FlinkRowCodec::new_with_kernel_mode(schema.clone(), KernelMode::Avx2) else {
+        return;
+    };
+    for rows in [
+        0usize, 1, 3, 4, 7, 8, 9, 127, 128, 129, 255, 256, 257, 511, 512, 513,
+    ] {
+        let nullable = |row: usize| (!row.is_multiple_of(5)).then_some(row);
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from_iter(
+                (0..rows).map(|row| nullable(row).map(|value| value as i32)),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                (0..rows).map(|row| row as i64 * 10),
+            )),
+            Arc::new(Float32Array::from_iter(
+                (0..rows).map(|row| nullable(row).map(|value| value as f32 + 0.25)),
+            )),
+            Arc::new(Float64Array::from_iter_values(
+                (0..rows).map(|row| row as f64 + 0.5),
+            )),
+            Arc::new(Date32Array::from_iter(
+                (0..rows).map(|row| nullable(row).map(|value| 19_000 + value as i32)),
+            )),
+            Arc::new(
+                Decimal128Array::from_iter(
+                    (0..rows).map(|row| nullable(row).map(|value| value as i128 * 100)),
+                )
+                .with_precision_and_scale(18, 2)
+                .unwrap(),
+            ),
+            Arc::new(StringArray::from_iter(
+                (0..rows).map(|row| nullable(row).map(|value| format!("value-{value}"))),
+            )),
+        ];
+        let batch = RecordBatch::try_new(Arc::new(schema.to_arrow()), columns).unwrap();
+        let mut scalar_page = vec![0xa5; 1 << 20];
+        let mut avx2_page = vec![0x5a; 1 << 20];
+        assert_eq!(
+            scalar.encode_batch(&batch, &mut scalar_page).unwrap(),
+            avx2.encode_batch(&batch, &mut avx2_page).unwrap()
+        );
+        let used = flink_row_core::page::inspect_page(&scalar_page)
+            .unwrap()
+            .used_bytes;
+        assert_eq!(&scalar_page[..used], &avx2_page[..used]);
+        assert_eq!(scalar.decode_page(&scalar_page[..used]).unwrap(), batch);
+        assert_eq!(avx2.decode_page(&scalar_page[..used]).unwrap(), batch);
+    }
 }
 
 #[test]
@@ -492,6 +850,14 @@ fn decoder_rejects_corrupt_pages() {
     let mut p = page.clone();
     let bad = ((100000u64) << 32) | 100u64;
     p[96..104].copy_from_slice(&bad.to_le_bytes());
+    assert!(matches!(
+        codec.decode_page(&p),
+        Err(CodecError::InvalidRow { .. })
+    ));
+
+    // Inline string marker with an impossible length (> 7).
+    let mut p = page.clone();
+    p[96..104].copy_from_slice(&(0x88u64 << 56).to_le_bytes());
     assert!(matches!(
         codec.decode_page(&p),
         Err(CodecError::InvalidRow { .. })
